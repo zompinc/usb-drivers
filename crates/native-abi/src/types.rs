@@ -669,6 +669,10 @@ pub const USB_INPUT_FUNCTIONS: usize = 8;
 /// A bus host's message after START whose handles are its input control channels,
 /// where it cannot ask for them itself (`docs/microkernel/M5-LIFT.md` §11).
 pub const INPUT_CHANNELS_MARK: &[u8] = b"input-channels";
+/// A driver's message after START whose one handle is its chardev control,
+/// where the kernel has retired `chardev_control_create` and devmgr opened it
+/// on the core in `linuxd` (`docs/INTEL-GPU.md` §16).
+pub const CHARDEV_CONTROL_MARK: &[u8] = b"chardev-control";
 /// [`DeviceInfo::class`] of an xHCI USB host controller: base class 0C
 /// (serial bus), subclass 03 (USB), programming interface 30 (xHCI). Its
 /// driver may make an input control channel for each keyboard or mouse it
