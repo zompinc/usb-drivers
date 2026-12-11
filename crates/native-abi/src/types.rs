@@ -640,6 +640,13 @@ pub const TREE_FIRMWARE_FB: u16 = 6;
 /// `ferrix.powerctl.fake`. No window, no vector, nothing that reaches
 /// memory: its one use is `power_control_create`.
 pub const TREE_X86_POWER: u16 = 7;
+/// [`DeviceInfo::device_id`] of a TPM 2.0's node (`docs/microkernel/TPM-SEALED-KEYS.md`
+/// §4): published under `personality=user` where the ACPI `TPM2` table names the
+/// Command Response Buffer interface alone. One window, locality 0's page of the
+/// CRB registers and the buffers inside it, mapped uncached; no vector (its one
+/// holder polls); nothing that reaches memory. Held by the partition manager for
+/// the description's TPM row and never given to `devmgr`.
+pub const TREE_TPM_CRB: u16 = 8;
 /// Words `power_read` writes.
 pub const POWER_READ_WORDS: usize = 16;
 /// Bit `n` set: word `n` was read; a register that faulted is absent, not 0.

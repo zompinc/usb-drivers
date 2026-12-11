@@ -342,3 +342,9 @@ pub const UNIT_DATA_RIGHTS: Rights = Rights(Rights::READ.0 | Rights::MAP.0 | Rig
 /// What the partition manager holds of a data file or public data file a unit is handed
 /// (NS-4a, ledger 11656 H1): [`UNIT_DATA_RIGHTS`] and `DUPLICATE`, never `EXECUTE`.
 pub const HANDED_DATA_RIGHTS: Rights = Rights(UNIT_DATA_RIGHTS.0 | Rights::DUPLICATE.0);
+
+/// The TPM's node as the TPM service holds it (`docs/microkernel/TPM-SEALED-KEYS.md`
+/// §4, L.object.380): `MANAGE`, to map its one window, and `TRANSFER`, without which the
+/// manager could not write it into the service's start; never duplicated or bound, so the
+/// service holds the one handle it was given.
+pub const TPM_DEVICE_RIGHTS: Rights = Rights(Rights::MANAGE.0 | Rights::TRANSFER.0);
