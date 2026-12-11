@@ -414,6 +414,15 @@ pub const JOB_CPU_WEIGHT: u64 = 3;
 /// Setting it needs `RESERVE`; `job_get_quota` reads its size, what is drawn
 /// from it and the admissions refused.
 pub const JOB_RESERVE: u64 = 4;
+/// `job_set_limit`'s resource: the job tree's rate on the debug log, bytes a second
+/// (`docs/microkernel/NATIVE-SERVICES.md` §8, NS-12): set once by the partition manager on a
+/// service's job from its row, then only lowered; at most [`SERVICE_LOG_RATE_MAX`]. Every
+/// process of the job's tree writes from it, and all such jobs together from one share of
+/// an eighth of the kernel's ring a second.
+pub const JOB_DEBUG_RATE: u64 = 5;
+/// The most a service's row may give it on the debug log, bytes a second (NS-12).
+pub const SERVICE_LOG_RATE_MAX: u64 = 2048;
+
 /// `job_set_limit`'s limit that is no limit, and what `job_get_quota` reads
 /// for one.
 pub const UNLIMITED: u64 = u64::MAX;
