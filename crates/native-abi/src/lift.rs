@@ -73,6 +73,21 @@ pub struct BootPage {
     pub devices: u64,
     /// The time of day firmware gave at boot, in nanoseconds since the epoch; 0 for none.
     pub wall_clock: u64,
+    /// R2's pass-through control's alone (`docs/microkernel/TPM-SEALED-KEYS.md` section 9,
+    /// ledger 11847, 12038, 12057): a handle to the TPM's node, given only by that control's
+    /// never-landed side commit. The landed kernel writes 0 here, and the first `linuxd`'s
+    /// row holds no device, so a landed kernel that wrote anything else would stop its boot.
+    /// Read only through [`tpm_test_published`].
+    pub tpm_test: u32,
+}
+
+/// Whether `linuxd` publishes `/dev/tpm-test` (R2's pass-through control, ledger 12038 A1,
+/// 12057 C3): only when the Linux personality's `R2_PASSTHROUGH` is true, which no landed
+/// tree has, and the boot page's [`BootPage::tpm_test`] names a handle. While
+/// `passthrough` is false the node does not exist, whatever the field holds.
+#[must_use]
+pub const fn tpm_test_published(passthrough: bool, tpm_test: u32) -> bool {
+    passthrough && tpm_test != 0
 }
 
 /// Frames of linuxd's arena a program's page never takes: linuxd's own heap is
@@ -254,12 +269,13 @@ impl BootPage {
         memory_frames: 0,
         net_cores: 0,
         wall_clock: 0,
+        tpm_test: 0,
     };
 
     /// As the kernel writes it.
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; 88] {
-        let mut out = [0_u8; 88];
+    pub fn to_bytes(&self) -> [u8; 96] {
+        let mut out = [0_u8; 96];
         let words = [
             self.magic,
             u64::from(self.region) | u64::from(self.job) << 32,
@@ -272,6 +288,7 @@ impl BootPage {
             self.net_cores,
             self.devices,
             self.wall_clock,
+            u64::from(self.tpm_test),
         ];
         for (slot, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(words) {
             slot.copy_from_slice(&word.to_le_bytes());
