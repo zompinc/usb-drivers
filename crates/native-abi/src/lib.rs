@@ -46,6 +46,7 @@
 
 pub mod arch;
 pub mod bootstrap;
+pub mod declared;
 pub mod directory;
 pub mod exception;
 pub mod first;

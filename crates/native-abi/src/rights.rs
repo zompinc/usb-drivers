@@ -348,3 +348,8 @@ pub const HANDED_DATA_RIGHTS: Rights = Rights(UNIT_DATA_RIGHTS.0 | Rights::DUPLI
 /// manager could not write it into the service's start; never duplicated or bound, so the
 /// service holds the one handle it was given.
 pub const TPM_DEVICE_RIGHTS: Rights = Rights(Rights::MANAGE.0 | Rights::TRANSFER.0);
+
+/// A unit's end of the kernel's network pair as the unit holds it
+/// (NATIVE-SERVICES-NET.md §2): a channel's rights but `DUPLICATE`, so the end the
+/// manager keeps across starts is the only one there is to keep.
+pub const UNIT_NET_RIGHTS: Rights = Rights(Rights::CHANNEL.0 & !Rights::DUPLICATE.0);

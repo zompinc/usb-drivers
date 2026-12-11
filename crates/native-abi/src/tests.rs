@@ -661,3 +661,19 @@ fn continue_goes_back_in_after_a_kick_or_a_fault_at_a_user_address() {
     assert!(!may_continue(true, fault, END, END));
     assert!(!may_continue(true, fault, 0xFFFF_8000_0000_0000, END));
 }
+
+#[test]
+fn the_reserved_table_reads_back_and_refuses_past_its_room() {
+    use crate::lift::{RESERVED_MOST, reserved_spans, reserved_table};
+    let spans = [(6_u8, 7_u16, 7_u16), (17, 443, 443), (6, 61_000, 61_099)];
+    let table = reserved_table(spans.iter().copied()).expect("it fits");
+    assert!(reserved_spans(&table).eq(spans.iter().copied()));
+    assert_eq!(reserved_spans(&[0; 4]).count(), 0, "an empty table");
+    let many = (0..=RESERVED_MOST).map(|port| (6_u8, port as u16 + 1, port as u16 + 1));
+    assert!(reserved_table(many).is_none(), "one span past the room");
+    let full = (0..RESERVED_MOST).map(|port| (6_u8, port as u16 + 1, port as u16 + 1));
+    assert_eq!(
+        reserved_spans(&reserved_table(full).expect("fits")).count(),
+        RESERVED_MOST
+    );
+}

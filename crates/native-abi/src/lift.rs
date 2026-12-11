@@ -81,6 +81,73 @@ pub struct BootPage {
 /// the arena under `kernel_memory=retyped` (`docs/microkernel/K16.md`, R.5).
 pub const ARENA_KEPT_FRAMES: u64 = 16 << 20 >> 12;
 
+/// Where in the boot page the reserved ports start: every port and range a native service
+/// unit declares (`docs/microkernel/NATIVE-SERVICES-NET.md` §2 step 3, §4), which `linuxd`'s
+/// stack refuses to bind. A count (`u32`), then [`RESERVED_MOST`] spans of
+/// [`RESERVED_SPAN_BYTES`]: protocol (6 TCP, 17 UDP), a zero byte, first and last port.
+pub const RESERVED_AT: usize = 128;
+/// Bytes of one reserved span.
+pub const RESERVED_SPAN_BYTES: usize = 6;
+/// The most reserved spans a boot page holds: past them the kernel refuses the description.
+pub const RESERVED_MOST: usize = (COMMAND_LINE_AT - RESERVED_AT - 4) / RESERVED_SPAN_BYTES;
+/// Bytes of the reserved table, count included.
+pub const RESERVED_BYTES: usize = COMMAND_LINE_AT - RESERVED_AT;
+
+// The page's fixed part ends before the reserved table.
+const _: () = assert!(
+    size_of::<BootPage>() <= RESERVED_AT,
+    "the boot page's fields reach the reserved table"
+);
+
+/// The reserved table for `spans` (protocol, first, last), or `None` past
+/// [`RESERVED_MOST`].
+#[must_use]
+pub fn reserved_table(spans: impl Iterator<Item = (u8, u16, u16)>) -> Option<[u8; RESERVED_BYTES]> {
+    let mut out = [0_u8; RESERVED_BYTES];
+    let mut count = 0_usize;
+    for (protocol, first, last) in spans {
+        if count == RESERVED_MOST {
+            return None;
+        }
+        let at = 4 + count * RESERVED_SPAN_BYTES;
+        let span = [protocol, 0]
+            .into_iter()
+            .chain(first.to_le_bytes())
+            .chain(last.to_le_bytes());
+        for (slot, byte) in out.iter_mut().skip(at).zip(span) {
+            *slot = byte;
+        }
+        count += 1;
+    }
+    for (slot, byte) in out.iter_mut().zip((count as u32).to_le_bytes()) {
+        *slot = byte;
+    }
+    Some(out)
+}
+
+/// The spans of a reserved table as a boot page holds it, at most [`RESERVED_MOST`]; a
+/// count past it reads as that many.
+pub fn reserved_spans(table: &[u8]) -> impl Iterator<Item = (u8, u16, u16)> + Clone + '_ {
+    let word = |at: usize| {
+        table
+            .get(at..at + 2)
+            .and_then(|two| <[u8; 2]>::try_from(two).ok())
+            .map_or(0, u16::from_le_bytes)
+    };
+    let count = table
+        .get(..4)
+        .and_then(|four| <[u8; 4]>::try_from(four).ok())
+        .map_or(0, u32::from_le_bytes) as usize;
+    (0..count.min(RESERVED_MOST)).map(move |index| {
+        let at = 4 + index * RESERVED_SPAN_BYTES;
+        (
+            table.get(at).copied().unwrap_or(0),
+            word(at + 2),
+            word(at + 4),
+        )
+    })
+}
+
 /// Where in the boot page the command line starts.
 pub const COMMAND_LINE_AT: usize = 256;
 /// The command line's room: it ends where the device table starts.
