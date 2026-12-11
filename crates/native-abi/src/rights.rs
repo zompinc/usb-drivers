@@ -323,3 +323,22 @@ impl Requested {
 /// `Image::new` narrows a VMO handle to.
 pub const IMAGE_RIGHTS: Rights =
     Rights(Rights::READ.0 | Rights::MAP.0 | Rights::EXECUTE.0 | Rights::TRANSFER.0);
+
+/// What the partition manager holds of an image a service unit is handed
+/// (`docs/microkernel/NATIVE-SERVICES.md` §3.4, NS-4a): [`IMAGE_RIGHTS`] and
+/// `DUPLICATE`, so that each start of the service gets a duplicate with
+/// [`IMAGE_RIGHTS`] alone and the manager keeps the image for the next.
+pub const HANDED_IMAGE_RIGHTS: Rights = Rights(IMAGE_RIGHTS.0 | Rights::DUPLICATE.0);
+
+/// The debug log as a service unit holds it (NS-4a, ledger 11563 D4): it writes, and
+/// the handle can be moved, which is how the manager gives it and how a unit gives its
+/// own children theirs; never duplicated, so a unit has the one handle it was given.
+pub const UNIT_LOG_RIGHTS: Rights = Rights(Rights::WRITE.0 | Rights::TRANSFER.0);
+
+/// A data file or a public data file as a service unit holds it (NS-4a; ledger 11576 M2,
+/// 11632 T5): read and mapped and moved, never written, executed or duplicated.
+pub const UNIT_DATA_RIGHTS: Rights = Rights(Rights::READ.0 | Rights::MAP.0 | Rights::TRANSFER.0);
+
+/// What the partition manager holds of a data file or public data file a unit is handed
+/// (NS-4a, ledger 11656 H1): [`UNIT_DATA_RIGHTS`] and `DUPLICATE`, never `EXECUTE`.
+pub const HANDED_DATA_RIGHTS: Rights = Rights(UNIT_DATA_RIGHTS.0 | Rights::DUPLICATE.0);
