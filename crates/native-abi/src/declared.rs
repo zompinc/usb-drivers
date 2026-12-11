@@ -39,6 +39,48 @@ pub const UDP: u8 = 17;
 /// `MAX_PORTS`).
 pub const NETD_FURTHER_ENDS: usize = 7;
 
+/// The kernel's word to `devmgr` with the further ends (`PARTS`, then how many of them,
+/// from the first, are partitions' cores; the rest are units' network ends), and the bytes
+/// it takes (F-147).
+pub const FURTHER_ENDS_MAGIC: [u8; 5] = *b"PARTS";
+/// Bytes of that word.
+pub const FURTHER_ENDS_BYTES: usize = 8;
+/// `devmgr`'s word to `netd` with a further partition's cores.
+pub const FURTHER_PARTITION: [u8; 8] = *b"PART    ";
+/// `devmgr`'s word to `netd` with a unit's network end: a unit's, never a partition's,
+/// served only with the kernel's `FXSP` (F-147).
+pub const FURTHER_UNIT: [u8; 8] = *b"UNIT    ";
+
+/// The kernel's word saying `partitions` of the further ends are partitions' cores, or
+/// `None` past [`NETD_FURTHER_ENDS`].
+#[must_use]
+pub fn further_ends(partitions: usize) -> Option<[u8; FURTHER_ENDS_BYTES]> {
+    let count = u8::try_from(partitions)
+        .ok()
+        .filter(|_| partitions <= NETD_FURTHER_ENDS)?;
+    let mut out = [0_u8; FURTHER_ENDS_BYTES];
+    for (slot, byte) in out
+        .iter_mut()
+        .zip(FURTHER_ENDS_MAGIC.iter().chain(&[count]))
+    {
+        *slot = *byte;
+    }
+    Some(out)
+}
+
+/// How many further ends are partitions', if `bytes` are that word whole: the magic, a
+/// count of at most [`NETD_FURTHER_ENDS`], and every other byte zero.
+#[must_use]
+pub fn partitions_of(bytes: &[u8]) -> Option<usize> {
+    let bytes = <[u8; FURTHER_ENDS_BYTES]>::try_from(bytes).ok()?;
+    let count = usize::from(*bytes.get(5)?);
+    let rest_zero = bytes
+        .get(6..)
+        .is_some_and(|rest| rest.iter().all(|&byte| byte == 0));
+    (bytes.get(..5) == Some(&FURTHER_ENDS_MAGIC[..]) && rest_zero && count <= NETD_FURTHER_ENDS)
+        .then_some(count)
+}
+
 /// The message for the unit at `row`, from its link's payload's first [`PORTS_BYTES`].
 #[must_use]
 pub fn encode(row: u16, ports: &[u8; PORTS_BYTES]) -> [u8; BYTES] {

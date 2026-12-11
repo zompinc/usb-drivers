@@ -677,3 +677,26 @@ fn the_reserved_table_reads_back_and_refuses_past_its_room() {
         RESERVED_MOST
     );
 }
+
+/// Verifies: L.object.413
+#[test]
+fn the_kernels_word_on_further_ends_reads_back_and_refuses_the_rest() {
+    use crate::declared::{NETD_FURTHER_ENDS, further_ends, partitions_of};
+    for partitions in 0..=NETD_FURTHER_ENDS {
+        let said = further_ends(partitions).expect("within the most");
+        assert_eq!(partitions_of(&said), Some(partitions));
+    }
+    assert_eq!(further_ends(NETD_FURTHER_ENDS + 1), None);
+    let mut said = further_ends(1).expect("one");
+    said[7] = 1;
+    assert_eq!(partitions_of(&said), None, "a byte past the count");
+    assert_eq!(
+        partitions_of(b"PARTS"),
+        None,
+        "the old word, without a count"
+    );
+    let mut past = further_ends(0).expect("none");
+    past[5] = 8;
+    assert_eq!(partitions_of(&past), None, "a count past the most");
+    assert_eq!(partitions_of(b"PARTZ\x01\0\0"), None, "another magic");
+}
