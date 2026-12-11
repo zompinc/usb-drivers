@@ -32,6 +32,13 @@ pub const TCP: u8 = 6;
 /// UDP's.
 pub const UDP: u8 = 17;
 
+/// The most ends `devmgr` keeps for `netd` past the first partition's cores: further
+/// partitions' and units' together. The one source (ledger 11750 A2) of the kernel's refusal
+/// of an eighth (`boot_authority`), `devmgr`'s slots for them (`FURTHER_MOST`) and `netd`'s
+/// switch ports, which are one more, the first partition's (`ferrix-netswitch`'s
+/// `MAX_PORTS`).
+pub const NETD_FURTHER_ENDS: usize = 7;
+
 /// The message for the unit at `row`, from its link's payload's first [`PORTS_BYTES`].
 #[must_use]
 pub fn encode(row: u16, ports: &[u8; PORTS_BYTES]) -> [u8; BYTES] {
