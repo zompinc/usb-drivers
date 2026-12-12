@@ -1,5 +1,10 @@
 //! What the kernel gives `linuxd` at its start (`docs/microkernel/M5-LIFT.md` §6).
 
+/// `CLOCK_READ`'s question for the wall clock: whole seconds since the epoch,
+/// `BAD_STATE` while nothing set it (NATIVE-SERVICES.md §8, NS-11a). The RTC's time
+/// at boot carried forward by the counter, never corrected: good for an HTTP `Date`
+/// or an expiry that also bounds itself, never for a certificate (ND-6).
+pub const CLOCK_REALTIME_SECONDS: usize = 1;
 /// `CLOCK_READ`'s question for the counter's frequency: the TSC's, in hertz, when
 /// the kernel's clock is the TSC and ring 3 can make the same sum; 0 when it is not.
 pub const CLOCK_COUNTER_HZ: usize = 2;
