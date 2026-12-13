@@ -372,3 +372,21 @@ fn the_service_poll_backs_off_while_idle() {
     assert_eq!(next_service_poll(SERVICE_POLL_IDLE_MAX, true), SERVICE_POLL);
     assert_eq!(next_service_poll(0, false), SERVICE_POLL);
 }
+
+#[test]
+fn watchdog_survives_first_interrupt_and_busy_control_channels() {
+    use crate::bus::{SERVICE_POLL as FAST, SERVICE_POLL_IDLE_MAX as MAX, ServiceWatch};
+    let mut watch = ServiceWatch::new(0);
+    assert_eq!(watch.deadline(1), 1);
+    assert!(watch.due(FAST));
+    watch.interrupt(FAST);
+    assert!(!watch.due(FAST + MAX - 1));
+    assert!(watch.due(FAST + MAX));
+    let now = FAST + MAX;
+    for t in 0..FAST / 100_000 {
+        watch.activity(now + t * 100_000);
+        assert_eq!(watch.deadline(u64::MAX), now + FAST);
+    }
+    assert!(watch.due(now + FAST));
+    assert!(!watch.due(now + FAST));
+}

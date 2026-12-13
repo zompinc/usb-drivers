@@ -93,6 +93,48 @@ pub const fn next_service_poll(prev: u64, moved: bool) -> u64 {
         doubled
     }
 }
+/// Absolute deadline for checking for a missed controller interrupt.
+/// Unrelated channel traffic may shorten this wait, never postpone it.
+#[derive(Debug)]
+pub struct ServiceWatch {
+    due: u64,
+    interval: u64,
+}
+impl ServiceWatch {
+    /// Start with the short keyboard service interval.
+    #[must_use]
+    pub const fn new(now: u64) -> Self {
+        Self {
+            due: now.saturating_add(SERVICE_POLL),
+            interval: SERVICE_POLL,
+        }
+    }
+    /// Earlier of the current event watchdog and the bus topology scan.
+    #[must_use]
+    pub fn deadline(&self, scan: u64) -> u64 {
+        self.due.min(scan)
+    }
+    /// Call after forwarding reports. Activity can only shorten the wait.
+    pub fn activity(&mut self, now: u64) {
+        self.interval = SERVICE_POLL;
+        self.due = self.due.min(now.saturating_add(SERVICE_POLL));
+    }
+    /// A real interrupt serviced the event ring. Keep a watchdog armed.
+    pub fn interrupt(&mut self, now: u64) {
+        self.interval = SERVICE_POLL_IDLE_MAX;
+        self.due = now.saturating_add(self.interval);
+    }
+    /// Whether a timed service is required. Idle checks back off.
+    pub fn due(&mut self, now: u64) -> bool {
+        if now < self.due {
+            return false;
+        }
+        self.interval = next_service_poll(self.interval, false);
+        self.due = now.saturating_add(self.interval);
+        true
+    }
+}
+
 /// The most devices, hubs included.
 pub const MAX_DEVICES: usize = 16;
 /// The most keyboards and mice at once: the kernel's
