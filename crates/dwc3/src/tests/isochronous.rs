@@ -353,8 +353,14 @@ fn a_stream_that_runs_dry_starts_again() {
         );
     }
     open(&rig, &[MICROPHONE_PHYSICAL]);
+    // The intervals the host lost before the first packet went: the start,
+    // which no run came before.
+    let mut starting = None;
     for _ in 0..8 * 20 {
         tick(&mut rig);
+        if starting.is_none() && !received(&rig, MICROPHONE_PHYSICAL).is_empty() {
+            starting = Some(lost(&rig, MICROPHONE_PHYSICAL));
+        }
     }
     assert_eq!(
         received(&rig, MICROPHONE_PHYSICAL).len(),
@@ -371,6 +377,13 @@ fn a_stream_that_runs_dry_starts_again() {
     assert!(rig.controller.iso_running(MICROPHONE), "running again");
     assert!(packets.len() >= 30, "and streaming: {}", packets.len());
     assert!(in_order(&packets), "nothing repeated");
+    let gap = lost(&rig, MICROPHONE_PHYSICAL) - starting.expect("the four went");
+    assert!(gap > 0, "the host lost intervals while it was dry");
+    assert_eq!(
+        rig.controller.iso_missed(MICROPHONE),
+        gap,
+        "the gap counts as missed"
+    );
     rig.assert_clean();
 }
 
