@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# Declared so the schema linter accepts `env.ACT`, which act sets locally.
+env:
+  ACT:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    # A public repository: GitHub-hosted runners, never self-hosted ones,
+    # since fork pull requests run here.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # GitHub's runners have rustup; act's image does not.
+      - name: Install rustup
+        if: ${{ env.ACT }}
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # rustup reads rust-toolchain.toml: the pinned compiler, its
+      # components and the AArch64 target.
+      - name: Install the toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !env.ACT }}
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # xhci-host's tests turn every feature on, so the steps above never
+      # see it with fewer; check each feature on its own, and none.
+      - name: Clippy, xhci-host per feature
+        run: |
+          for features in "" ehci storage hid bus; do
+            echo "::group::features: '$features'"
+            cargo clippy -p xhci-host --no-default-features --features "$features" --locked -- -D warnings
+            echo "::endgroup::"
+          done
+
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --workspace --no-deps --locked
+          cargo doc -p xhci-host --no-deps --no-default-features --locked
+
+      - name: Build for bare-metal AArch64
+        run: |
+          cargo build --workspace --locked --target aarch64-unknown-none-softfloat
+          cargo build -p xhci-host --no-default-features --locked --target aarch64-unknown-none-softfloat
