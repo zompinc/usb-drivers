@@ -1,5 +1,5 @@
 [package]
-name = "ferrix-usb-device"
+name = "usb-function"
 description = "The device side of USB: chapter 9's standard requests and a CDC-ACM serial port, for any controller"
 version = "0.1.0"
 edition = "2024"

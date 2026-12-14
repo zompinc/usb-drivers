@@ -2,9 +2,9 @@
 
 Bare-metal USB controller drivers in Rust, `no_std`, written as logic over register and DMA-memory traits:
 
-- `crates/dwc3`: the Synopsys DWC3 controller in device mode.
-- `crates/usb-device`: the device side of USB (chapter 9's standard requests, a CDC-ACM serial port), for any controller.
-- `crates/usb-host`: a USB host: xHCI and EHCI, hubs, control, bulk and interrupt transfers, HID keyboards and mice, bulk-only disks.
+- `dwc3-device` (`crates/dwc3-device`): the Synopsys DWC3 controller in device mode.
+- `usb-function` (`crates/usb-function`): the device side of USB (chapter 9's standard requests, a CDC-ACM serial port), for any controller.
+- `xhci-host` (`crates/xhci-host`): a USB host: xHCI and EHCI, hubs, control, bulk and interrupt transfers, HID keyboards and mice, bulk-only disks.
 
 The rest are crates these depend on. Each driver is tested on the host against a model of its controller, so `cargo test` needs no hardware.
 
@@ -27,7 +27,7 @@ cargo build --workspace --target aarch64-unknown-none-softfloat
 The crates are not on crates.io (`publish = false`). Depend on one by git revision:
 
 ```toml
-ferrix-dwc3 = { git = "https://github.com/zompinc/usb-drivers", rev = "<commit>" }
+dwc3-device = { git = "https://github.com/zompinc/usb-drivers", rev = "<commit>" }
 ```
 
 ## License

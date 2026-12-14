@@ -46,7 +46,7 @@
 //! the packets in order, a missed interval as an empty one; a group goes
 //! back once its four are read.
 
-use ferrix_usb_device::{EndpointInfo, Speed, TransferKind};
+use usb_function::{EndpointInfo, Speed, TransferKind};
 
 use crate::controller::{Controller, Notice};
 use crate::endpoint::{Endpoint, physical};

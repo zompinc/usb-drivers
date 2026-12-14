@@ -3,10 +3,10 @@
 version = 4
 
 [[package]]
-name = "ferrix-dwc3"
+name = "dwc3-device"
 version = "0.1.0"
 dependencies = [
- "ferrix-usb-device",
+ "usb-function",
 ]
 
 [[package]]
@@ -37,11 +37,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrix-usb-device"
+name = "ferrix-usb-serial"
 version = "0.1.0"
 
 [[package]]
-name = "ferrix-usb-host"
+name = "ferrix-usbif"
+version = "0.1.0"
+
+[[package]]
+name = "usb-function"
+version = "0.1.0"
+
+[[package]]
+name = "xhci-host"
 version = "0.1.0"
 dependencies = [
  "ferrix-inputctl",
@@ -50,11 +58,3 @@ dependencies = [
  "ferrix-usb-serial",
  "ferrix-usbif",
 ]
-
-[[package]]
-name = "ferrix-usb-serial"
-version = "0.1.0"
-
-[[package]]
-name = "ferrix-usbif"
-version = "0.1.0"

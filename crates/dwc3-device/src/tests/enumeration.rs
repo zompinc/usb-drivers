@@ -3,10 +3,10 @@
 
 use std::vec;
 
-use ferrix_usb_device::acm::{
+use usb_function::acm::{
     DEVICE, FULL_SPEED_CONFIGURATION, HIGH_SPEED_CONFIGURATION, LineCoding, SerialPort,
 };
-use ferrix_usb_device::{EndpointInfo, Function, Reply, Setup, Speed, Status};
+use usb_function::{EndpointInfo, Function, Reply, Setup, Speed, Status};
 
 use super::model::{ABL_EVENTS, HostError, PAGES, Regs};
 use super::rig::{ADDRESS, Rig};
