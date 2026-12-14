@@ -30,6 +30,9 @@ pub const PIPE_BYTES: usize = 64;
 /// The most one request of a bulk IN stream reads: a high-speed bulk
 /// endpoint's packet, or several full-speed ones.
 pub const STREAM_BYTES: usize = 512;
+/// The largest packet an isochronous endpoint moves here: a USB audio
+/// device's, a few milliseconds of 48 kHz stereo at most.
+pub const ISO_BYTES: usize = 64;
 
 /// Why the controller would not come up, or a transfer failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -471,5 +474,74 @@ pub trait Host {
     /// be writing it.
     fn close_stream(&mut self, stream: usize) {
         let _ = stream;
+    }
+
+    /// Open isochronous endpoint `endpoint` of `target`, IN if `inward`:
+    /// its index. A packet moves each service interval, never retried, as
+    /// a USB audio device's streams do. The device's interface must be at
+    /// the alternate setting that has the endpoint; selecting it is the
+    /// caller's, after this.
+    ///
+    /// IN: requests are kept queued, and what each read waits for
+    /// [`Host::iso_read`]; a reader that falls behind loses the oldest.
+    /// OUT: [`Host::iso_write`] queues one interval's packet.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] from a controller without isochronous
+    /// transfers, [`Error::NoPipe`] when every isochronous endpoint is open,
+    /// [`Error::TooLong`] for a packet past [`ISO_BYTES`].
+    fn open_iso(
+        &mut self,
+        target: &Target,
+        endpoint: &Endpoint,
+        inward: bool,
+    ) -> Result<usize, Error> {
+        let _ = (target, endpoint, inward);
+        Err(Error::Unsupported)
+    }
+
+    /// Queue one interval's packet on isochronous OUT endpoint `iso`:
+    /// whether it was taken. It is not when the queue is full, the packet
+    /// is larger than the endpoint's, or `iso` is not an open OUT endpoint.
+    fn iso_write(&mut self, iso: usize, packet: &[u8]) -> bool {
+        let _ = (iso, packet);
+        false
+    }
+
+    /// How many packets [`Host::iso_write`] would take now on `iso`.
+    fn iso_room(&self, iso: usize) -> usize {
+        let _ = iso;
+        0
+    }
+
+    /// Packets queued on isochronous OUT endpoint `iso` and not yet sent.
+    fn iso_queued(&self, iso: usize) -> usize {
+        let _ = iso;
+        0
+    }
+
+    /// The oldest packet isochronous IN endpoint `iso` received and nobody
+    /// read, copied into `bytes`: its length, or `None` if none waits.
+    /// Only what [`Host::service`] or a wait took off the controller is
+    /// here.
+    fn iso_read(&mut self, iso: usize, bytes: &mut [u8]) -> Option<usize> {
+        let _ = (iso, bytes);
+        None
+    }
+
+    /// How many intervals isochronous endpoint `iso` lost since it was
+    /// opened: missed by the controller, failed, or gone by with nothing
+    /// queued to move (each counted once, though it may stand for several),
+    /// and IN packets dropped because nobody read them.
+    fn iso_missed(&self, iso: usize) -> u32 {
+        let _ = iso;
+        0
+    }
+
+    /// Close isochronous endpoint `iso`, and wait until the controller can
+    /// no longer be using its memory.
+    fn close_iso(&mut self, iso: usize) {
+        let _ = iso;
     }
 }
