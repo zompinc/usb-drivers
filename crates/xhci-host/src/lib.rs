@@ -22,8 +22,9 @@
 //! * [`usb`]: the standard requests and descriptors;
 //! * [`hub`]: the hub class's requests and port status;
 //! * [`hid`]: the boot protocol's reports, and the events and HELLO they make;
-//! * [`bus`]: enumeration, hot plugging, what the driver hands the core,
-//!   and the interfaces it exports to class drivers of their own;
+//! * `bus` (feature `bus`): enumeration, hot plugging, what the driver
+//!   hands the core, and the interfaces it exports to class drivers of
+//!   their own;
 //! * [`watch`]: which functions' raw reports the driver says, when asked.
 //!
 //! # What is not here
@@ -39,12 +40,13 @@
 //! A control transfer takes a few frames, and a port reset fifty
 //! milliseconds; enumeration waits for both in place, through
 //! [`Clock::sleep_nanos`]. Interrupt pipes never wait: the controller
-//! completes them in memory, and [`bus::Bus::on_interrupt`] reads what it
+//! completes them in memory, and `bus::Bus::on_interrupt` reads what it
 //! wrote.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "bus")]
 pub mod bus;
 pub mod ehci;
 pub mod hid;
