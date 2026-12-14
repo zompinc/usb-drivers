@@ -33,7 +33,10 @@
 //! missed interval, the stream has run dry: the processor ends the transfer
 //! and starts again at the host's next transfer-not-ready, a few intervals
 //! lost. What was queued to send and handed over is dropped then; late
-//! audio is worse than none.
+//! audio is worse than none. The intervals between the last group the
+//! controller finished and the restart count as missed, so
+//! [`Controller::iso_missed`] shows the gap, not only the intervals the
+//! controller itself reports missed. A group ended part sent counts whole.
 //!
 //! # The program's side
 //!
@@ -112,6 +115,10 @@ pub(crate) struct Ring {
     frame: u16,
     /// Intervals that went by with nothing moved.
     missed: u32,
+    /// The 16-bit (micro)frame of the interval after the last one the
+    /// controller finished, while the endpoint has run since it was enabled:
+    /// where a restart would have carried on from without a gap.
+    next: Option<u16>,
 }
 
 impl Ring {
@@ -125,6 +132,7 @@ impl Ring {
             run: Run::Idle { asked: false },
             frame: 0,
             missed: 0,
+            next: None,
         }
     }
 
@@ -435,7 +443,16 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             let (status, ended) = self.command_status(number, command, parameters)?;
             resource = ((ended >> DEPCMD_PARAM_SHIFT) & 0x7F) as u8;
             if status == 0 {
-                endpoint.ring.run = Run::Started(resource);
+                let ring = &mut endpoint.ring;
+                if let Some(next) = ring.next {
+                    // The intervals from where the last run stopped to this
+                    // start went by with nothing moved. Frames count modulo
+                    // 2^16, so a gap of more than that is undercounted.
+                    let gap = (start.wrapping_sub(u32::from(next)) & 0xFFFF) / step;
+                    ring.missed = ring.missed.saturating_add(gap);
+                }
+                ring.next = Some(start as u16);
+                ring.run = Run::Started(resource);
                 self.set_endpoint(slot, endpoint);
                 return Ok(());
             }
@@ -514,6 +531,10 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             },
         );
         ring.done = (group + 1) % ISO_GROUPS;
+        let step = interval(&info) * ISO_GROUP as u32;
+        ring.next = ring
+            .next
+            .map(|next| (u32::from(next).wrapping_add(step) & 0xFFFF) as u16);
         if info.is_in() {
             notice.sent = true;
         } else {
