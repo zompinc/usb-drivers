@@ -193,4 +193,5 @@ fn merge(into: &mut Notice, from: Notice) {
     into.received |= from.received;
     into.sent |= from.sent;
     into.suspended |= from.suspended;
+    into.interface |= from.interface;
 }

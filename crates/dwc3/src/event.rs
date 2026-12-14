@@ -86,6 +86,11 @@ pub const CONTROL_STATUS: u8 = 2;
 
 /// An endpoint event's status: the transfer ended on a short packet.
 pub const STATUS_SHORT: u8 = 1 << 1;
+/// A transfer in progress event's status: a bus error.
+pub const STATUS_BUS_ERROR: u8 = 1 << 0;
+/// A transfer in progress event's status, on an isochronous endpoint: an
+/// interval went by with no TRB ready for it, or a TRB ran late.
+pub const STATUS_MISSED_ISOC: u8 = 1 << 3;
 
 impl Event {
     /// Decode a raw entry.

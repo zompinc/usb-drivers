@@ -19,8 +19,9 @@
 //! * [`trb`]: the transfer request blocks the controller walks;
 //! * [`layout`]: where each of those lives in the DMA area;
 //! * endpoint 0's three-stage control transfers, answered by a
-//!   [`ferrix_usb_device::Function`], and the bulk and interrupt
-//!   endpoints' data, in two private modules.
+//!   [`ferrix_usb_device::Function`], the bulk and interrupt endpoints'
+//!   data, and the isochronous endpoints' rings, in three private
+//!   modules.
 //!
 //! The register offsets, bits and command codes are the ones Linux's
 //! driver uses (`drivers/usb/dwc3/core.h`, `gadget.h`, and the sequences
@@ -71,6 +72,7 @@ pub mod controller;
 mod endpoint;
 mod ep0;
 pub mod event;
+mod isochronous;
 pub mod layout;
 mod regs;
 pub mod trb;
@@ -198,7 +200,9 @@ pub enum Error {
     },
     /// `GEVNTCOUNT` counted more than the event buffer holds.
     Events(u32),
-    /// The function listed more endpoints than there are places for.
+    /// The function listed more endpoints than there are places for, or an
+    /// isochronous one with packets larger than
+    /// [`layout::ISO_PACKET_BYTES`].
     Endpoints,
 }
 

@@ -116,6 +116,9 @@ pub struct Notice {
     pub sent: bool,
     /// The link was suspended.
     pub suspended: bool,
+    /// The host switched an interface to another alternate setting, which
+    /// enabled or disabled endpoints: an audio stream opened or closed.
+    pub interface: bool,
 }
 
 /// The controller, running, and its memory.
@@ -133,6 +136,9 @@ pub struct Controller<R, D, C> {
     /// The IN endpoints, by address, whose transfers of whole packets end
     /// without a zero-length packet: a bit per endpoint number.
     pub(crate) no_zero_packets: u16,
+    /// A bit per physical endpoint given a transfer resource since the
+    /// configuration's `DEPSTARTCFG`.
+    pub(crate) resources: u32,
 }
 
 impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
@@ -161,6 +167,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             ep0: Ep0::new(),
             endpoints: [Endpoint::new(); MAX_ENDPOINTS],
             no_zero_packets: 0,
+            resources: 0,
         };
         match controller.bring_up() {
             Ok(()) => Ok(controller),
@@ -458,6 +465,12 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                 parameter,
                 ..
             } => self.endpoint_command_complete(physical, parameter),
+            Event::Endpoint {
+                physical,
+                kind: kind @ (EndpointEvent::XferInProgress | EndpointEvent::XferNotReady),
+                status,
+                parameter,
+            } => self.iso_event(physical, kind, status, parameter, notice),
             Event::Device(device) => self.device_event(device, function, notice),
             Event::Endpoint { .. } | Event::Other(_) => Ok(()),
         }
@@ -536,6 +549,29 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         command: u32,
         parameters: [u32; 3],
     ) -> Result<u32, Error> {
+        let (status, ended) = self.command_status(physical, command, parameters)?;
+        if status != 0 {
+            return Err(Error::Command {
+                physical,
+                command: (command & 0xF) as u8,
+                status: Some(status),
+            });
+        }
+        Ok(ended)
+    }
+
+    /// Run an endpoint command and wait for it: its status, and what
+    /// `DEPCMD` read when it ended, whatever the status.
+    ///
+    /// # Errors
+    ///
+    /// The command never ended.
+    pub(crate) fn command_status(
+        &mut self,
+        physical: u8,
+        command: u32,
+        parameters: [u32; 3],
+    ) -> Result<(u8, u32), Error> {
         self.issue(physical, command | DEPCMD_CMDACT, parameters);
         let base = depcmd_base(physical);
         let registers = &self.registers;
@@ -544,23 +580,14 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             ended = registers.read32(base + DEPCMD);
             ended & DEPCMD_CMDACT == 0
         });
-        let code = (command & 0xF) as u8;
         if !done {
             return Err(Error::Command {
                 physical,
-                command: code,
+                command: (command & 0xF) as u8,
                 status: None,
             });
         }
-        let status = ((ended >> DEPCMD_STATUS_SHIFT) & 0xF) as u8;
-        if status != 0 {
-            return Err(Error::Command {
-                physical,
-                command: code,
-                status: Some(status),
-            });
-        }
-        Ok(ended)
+        Ok((((ended >> DEPCMD_STATUS_SHIFT) & 0xF) as u8, ended))
     }
 
     /// Write a command's parameters, then the command.
