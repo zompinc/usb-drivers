@@ -10,9 +10,9 @@ ferrix-errno = { path = "crates/errno" }
 ferrix-inputctl = { path = "crates/inputctl" }
 ferrix-linux-abi = { path = "crates/linux-abi" }
 ferrix-native-abi = { path = "crates/native-abi" }
-ferrix-usb-device = { path = "crates/usb-device" }
 ferrix-usb-serial = { path = "crates/usb-serial" }
 ferrix-usbif = { path = "crates/usbif" }
+usb-function = { path = "crates/usb-function" }
 
 [workspace.lints.rust]
 # From ferrix, unchanged. The drivers write MMIO registers and DMA memory, so

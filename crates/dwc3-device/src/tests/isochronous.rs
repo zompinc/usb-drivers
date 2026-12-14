@@ -4,9 +4,7 @@
 
 use std::vec::Vec;
 
-use ferrix_usb_device::{
-    Effect, EndpointInfo, Function, Reply, Setup, Speed, Status, TransferKind,
-};
+use usb_function::{Effect, EndpointInfo, Function, Reply, Setup, Speed, Status, TransferKind};
 
 use super::rig::{ADDRESS, Rig};
 use crate::layout::ISO_TRBS;

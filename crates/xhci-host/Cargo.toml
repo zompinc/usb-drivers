@@ -1,5 +1,5 @@
 [package]
-name = "ferrix-usb-host"
+name = "xhci-host"
 description = "A USB host as logic over registers and DMA memory: EHCI and xHCI, hubs, HID keyboards and mice, bulk-only disks, and interfaces exported to class drivers of their own"
 version = "0.1.0"
 edition = "2024"

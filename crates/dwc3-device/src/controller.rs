@@ -41,7 +41,7 @@
 //! and Start Transfer's resource index in bits 16-22, which End Transfer
 //! must be given back. The wait is bounded.
 
-use ferrix_usb_device::{Function, Speed};
+use usb_function::{Function, Speed};
 
 use crate::endpoint::Endpoint;
 use crate::ep0::Ep0;
