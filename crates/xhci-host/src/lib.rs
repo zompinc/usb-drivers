@@ -21,11 +21,13 @@
 //! * [`storage`]: a disk over the bulk-only transport;
 //! * [`usb`]: the standard requests and descriptors;
 //! * [`hub`]: the hub class's requests and port status;
-//! * [`hid`]: the boot protocol's reports, and the events and HELLO they make;
+//! * `hid` (feature `hid`): the boot protocol's reports, and the events
+//!   and HELLO they make;
 //! * `bus` (feature `bus`): enumeration, hot plugging, what the driver
 //!   hands the core, and the interfaces it exports to class drivers of
 //!   their own;
-//! * [`watch`]: which functions' raw reports the driver says, when asked.
+//! * `watch` (feature `hid`): which functions' raw reports the driver
+//!   says, when asked.
 //!
 //! # What is not here
 //!
@@ -49,12 +51,14 @@
 #[cfg(feature = "bus")]
 pub mod bus;
 pub mod ehci;
+#[cfg(feature = "hid")]
 pub mod hid;
 pub mod host;
 pub mod hub;
 pub mod report;
 pub mod storage;
 pub mod usb;
+#[cfg(feature = "hid")]
 pub mod watch;
 pub mod xhci;
 
