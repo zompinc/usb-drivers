@@ -18,7 +18,7 @@
 //! * [`Host::release`]: xHCI gives the slot back.
 //!
 //! The rest -- root ports, control transfers, interrupt IN pipes -- is what
-//! [`crate::ehci::Controller`] always offered.
+//! `crate::ehci::Controller` always offered.
 
 use crate::Clock;
 use crate::usb::{Setup, Speed};

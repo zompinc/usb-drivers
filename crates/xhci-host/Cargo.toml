@@ -15,10 +15,12 @@ ferrix-usbif = { workspace = true, optional = true }
 [features]
 # ferrix's bus layer (`bus`): enumeration and hot plugging, and the
 # interfaces it exports to class drivers over ferrix's `usbif` protocol.
-bus = ["hid", "storage", "dep:ferrix-usbif"]
+bus = ["ehci", "hid", "storage", "dep:ferrix-usbif"]
 # Boot-protocol keyboards and mice, as the events of ferrix's input core
 # (`ferrix-inputctl`) with Linux's input codes (`ferrix-linux-abi`).
 hid = ["dep:ferrix-inputctl", "dep:ferrix-linux-abi"]
+# EHCI, the USB 2 host controller before xHCI.
+ehci = []
 # A disk over the bulk-only transport.
 storage = []
 
