@@ -1,0 +1,8 @@
+[toolchain]
+# Matches rockchip-hal and the other Zomp HALs, so the drivers build with the
+# compiler the firmware uses. Bumping it is its own commit.
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+# The tests run on the host; the drivers themselves are `no_std` and run on
+# bare-metal AArch64 (the Radxa ZERO 3W's RK3566).
+targets = ["aarch64-unknown-none-softfloat"]

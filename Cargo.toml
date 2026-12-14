@@ -1,0 +1,140 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+license = "MIT"
+
+[workspace.dependencies]
+ferrix-errno = { path = "crates/errno" }
+ferrix-inputctl = { path = "crates/inputctl" }
+ferrix-linux-abi = { path = "crates/linux-abi" }
+ferrix-native-abi = { path = "crates/native-abi" }
+ferrix-usb-device = { path = "crates/usb-device" }
+ferrix-usb-serial = { path = "crates/usb-serial" }
+ferrix-usbif = { path = "crates/usbif" }
+
+[workspace.lints.rust]
+# From ferrix, unchanged. The drivers write MMIO registers and DMA memory, so
+# `unsafe_code` is allowed and the burden moves onto every unsafe site:
+# `clippy::undocumented_unsafe_blocks` (denied below) requires a `SAFETY:`
+# comment on each block, `clippy::missing_safety_doc` a `# Safety` section on
+# each `unsafe fn`, and `unsafe_op_in_unsafe_fn` stops an `unsafe fn` body
+# from being an unchecked region.
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "deny"
+unused_crate_dependencies = "warn"
+unused_results = "deny"
+missing_debug_implementations = "deny"
+unused_qualifications = "warn"
+unreachable_pub = "warn"
+unexpected_cfgs = "deny"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+
+needless_pass_by_value = "warn"
+redundant_closure_for_method_calls = "warn"
+manual_let_else = "warn"
+cloned_instead_of_copied = "warn"
+implicit_clone = "warn"
+uninlined_format_args = "warn"
+doc_markdown = "warn"
+missing_errors_doc = "allow"
+module_name_repetitions = "allow"
+unwrap_used = "deny"
+excessive_nesting = "deny"
+too_many_lines = "deny"
+allow_attributes_without_reason = "deny"
+branches_sharing_code = "deny"
+collapsible_else_if = "deny"
+expect_used = "deny"
+# Every explicit panic has to be argued at the site: firmware has no
+# supervisor to restart it. `.clippy.toml` exempts test bodies.
+panic = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+# clippy cannot tell a runtime divisor from a constant one.
+integer_division = "allow"
+modulo_arithmetic = "allow"
+
+# -- The unsafe discipline, standing in for `unsafe_code = "deny"` ----------
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+# One unsafe operation per block, so a `SAFETY:` comment describes one claim
+# rather than covering a paragraph of them.
+multiple_unsafe_ops_per_block = "deny"
+# `transmute` between arbitrary types is how a driver gets a silently wrong
+# layout. Named conversions or `from_bits` instead.
+transmute_ptr_to_ptr = "warn"
+cast_ptr_alignment = "deny"
+# Physical/virtual address confusion is this project's characteristic bug, and
+# these are the casts that hide it.
+ptr_as_ptr = "warn"
+borrow_as_ptr = "warn"
+
+# -- Bugs that are silent when they happen ---------------------------------
+debug_assert_with_mut_call = "deny"
+read_zero_byte_vec = "deny"
+path_buf_push_overwrite = "deny"
+fallible_impl_from = "deny"
+panic_in_result_fn = "deny"
+mem_forget = "deny"
+rc_mutex = "deny"
+rc_buffer = "warn"
+mutex_atomic = "warn"
+
+# -- Hygiene ----------------------------------------------------------------
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+exit = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+# -- Consistency ------------------------------------------------------------
+str_to_string = "warn"
+semicolon_if_nothing_returned = "warn"
+redundant_type_annotations = "warn"
+unnecessary_self_imports = "warn"
+try_err = "warn"
+unneeded_field_pattern = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+empty_drop = "warn"
+trailing_empty_array = "warn"
+pathbuf_init_then_push = "warn"
+if_then_some_else_none = "warn"
+missing_assert_message = "warn"
+verbose_file_reads = "warn"
+filetype_is_file = "warn"
+create_dir = "warn"
+lossy_float_literal = "warn"
+while_float = "warn"
+suspicious_xor_used_as_pow = "warn"
+
+# -- Correctness ------------------------------------------------------------
+float_cmp = "warn"
+unwrap_in_result = "warn"
+checked_conversions = "warn"
+unnested_or_patterns = "warn"
+needless_continue = "warn"
+string_slice = "deny"
+iter_over_hash_type = "warn"
+redundant_clone = "warn"
+unused_async = "deny"
+
+# `panic = "abort"`: there is no unwinder on bare metal.
+[profile.dev]
+panic = "abort"
+overflow-checks = true
+
+[profile.release]
+panic = "abort"
+overflow-checks = true

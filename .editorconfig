@@ -1,0 +1,22 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+
+[*.md]
+trim_trailing_whitespace = false
+
+# Exceptions get a section and a comment saying why, e.g. code that follows an
+# upstream project's tab style.
+
+# rustfmt decides Rust's indentation (4 spaces).
+[*.rs]
+indent_size = 4
+
+[*.toml]
+indent_size = 4

@@ -1,0 +1,35 @@
+excessive-nesting-threshold = 5
+
+# From ferrix. `unwrap()` is denied and `expect()` too (see the
+# [workspace.lints.clippy] table in Cargo.toml); `panic!()` is denied alongside
+# them. All three are idiomatic in tests, where a failed
+# assertion SHOULD panic with a clear message, so these settings exempt test
+# bodies rather than production code.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+# Indexing is denied in production code for the same reason: `xs[i]` on a length
+# that a device chose is a panic, and in firmware a panic is the machine. In a
+# test an index is an assertion about a fixture the
+# test itself wrote.
+allow-indexing-slicing-in-tests = true
+
+# Hardware, specification and architecture names that read fine unbackticked in
+# prose. `..` keeps clippy's built-in defaults (OpenGL, WebGL, ...).
+doc-valid-idents = [
+    "UEFI", "ACPI", "RSDP", "XSDT", "MADT", "HPET", "MMIO", "NUMA", "SMP",
+    "TLB", "MMU", "IOMMU", "ASID", "PCID", "VMSAv8", "AArch64", "AArch32",
+    "TTBR0", "TTBR1", "TCR", "MAIR", "SCTLR", "VBAR", "ELR", "SPSR", "ESR",
+    "GICv2", "GICv3", "GICD", "GICR", "GICC", "PL011", "PSCI", "SBBR",
+    "APIC", "IOAPIC", "LAPIC", "GDT", "IDT", "TSS", "IST", "CR0", "CR2",
+    "CR3", "CR4", "MSR", "XSAVE", "FXSAVE", "SYSCALL", "SYSRET", "IRETQ",
+    "PML4", "PDPT", "NX", "SMEP", "SMAP", "UMIP", "KPTI", "CPUID",
+    "VirtIO", "PCIe", "NVMe", "AHCI", "MSI", "MSI-X", "DMA",
+    "IPv4", "IPv6", "ICMPv4", "ICMPv6", "NewReno", "NetworkManager",
+    "DHCPv4", "DHCPv6", "rtnetlink", "netlink", "getaddrinfo", "resolv",
+    "ferrousli", "busybox", "QEMU", "MacOS",
+    "ELF64", "PIE", "TLS", "VDSO", "cpio", "initramfs", "tmpfs", "procfs",
+    "devfs", "ext2", "ext4", "FAT32", "vfat", "musl", "libc", "rustc", "LLVM",
+    "PhysAddr", "VirtAddr", "BootInfo", "FerrixOS",
+    "..",
+]
