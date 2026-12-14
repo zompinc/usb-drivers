@@ -1,6 +1,6 @@
 [package]
 name = "xhci-host"
-description = "A USB host as logic over registers and DMA memory: EHCI and xHCI, hubs, HID keyboards and mice, bulk-only disks, and interfaces exported to class drivers of their own"
+description = "A USB host as logic over registers and DMA memory: xHCI, hubs, and control, interrupt, bulk and isochronous transfers; EHCI, HID keyboards and mice and bulk-only disks as features"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
