@@ -4,9 +4,9 @@ Bare-metal USB controller drivers in Rust, `no_std`, written as logic over regis
 
 - `dwc3-device` (`crates/dwc3-device`): the Synopsys DWC3 controller in device mode.
 - `usb-function` (`crates/usb-function`): the device side of USB (chapter 9's standard requests, a CDC-ACM serial port), for any controller.
-- `xhci-host` (`crates/xhci-host`): a USB host: xHCI and EHCI, hubs, control, bulk and interrupt transfers, HID keyboards and mice, bulk-only disks.
+- `xhci-host` (`crates/xhci-host`): a USB host: xHCI, hubs, and control, interrupt, bulk and isochronous transfers. Optional features add EHCI (`ehci`), bulk-only disks (`storage`), boot-protocol keyboards and mice as ferrix input events (`hid`), and ferrix's enumeration layer (`bus`).
 
-The rest are crates these depend on. Each driver is tested on the host against a model of its controller, so `cargo test` needs no hardware.
+The other crates came along because the optional features or the tests use them: ferrix's input, interface-export and system-call protocols, and its USB serial class drivers. The tests turn every feature on. Each driver is tested on the host against a model of its controller, so `cargo test` needs no hardware.
 
 ## Where the code came from
 

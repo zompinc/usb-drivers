@@ -2,8 +2,8 @@
 //! controller, the hubs behind it, and the keyboards, mice and disks behind
 //! those.
 //!
-//! `src/user/system/native/drivers/usb/usbhid` runs this in a ring-3 process under devmgr, for the
-//! STM32MP15 DK boards' USB host (`docs/INPUT.md` §7) and for a PC's xHCI
+//! In ferrix, where this crate came from, `usbhid` runs it in a ring-3
+//! process under devmgr, for the STM32MP15 DK boards' USB host (`docs/INPUT.md` §7) and for a PC's xHCI
 //! controllers (`docs/XHCI.md`). The process holds an
 //! `IoMapping` of the controller's registers, its interrupt, a VMO pinned
 //! with `PIN_COHERENT` for the memory the controller walks, and one control
@@ -14,10 +14,10 @@
 //! devices a DK board has on its bus:
 //!
 //! * [`host`]: what the bus asks of a controller, whichever it is;
-//! * `ehci` (feature `ehci`): that controller -- its reset, its two schedules, control
-//!   transfers, and interrupt pipes polled every frame;
+//! * `ehci` (feature `ehci`): that controller -- its reset, its two
+//!   schedules, control transfers, and interrupt pipes polled every frame;
 //! * [`xhci`]: that one -- the hand-over from firmware, its rings, device
-//!   slots, and control, interrupt and bulk transfers;
+//!   slots, and control, interrupt, bulk and isochronous transfers;
 //! * `storage` (feature `storage`): a disk over the bulk-only transport;
 //! * [`usb`]: the standard requests and descriptors;
 //! * [`hub`]: the hub class's requests and port status;
@@ -33,9 +33,9 @@
 //!
 //! Only the boot protocol: a keyboard's or mouse's boot interface, whose
 //! report layout the HID specification fixes, so no report descriptor is
-//! parsed. Isochronous transfers, bulk transfers behind EHCI, a full- or
-//! low-speed device on an EHCI root port -- which EHCI hands to a companion
-//! controller -- and `SuperSpeed` hubs are not driven.
+//! parsed. Isochronous transfers on EHCI, bulk transfers behind EHCI, a
+//! full- or low-speed device on an EHCI root port -- which EHCI hands to a
+//! companion controller -- and `SuperSpeed` hubs are not driven.
 //!
 //! # Waiting
 //!
