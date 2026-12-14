@@ -3,6 +3,7 @@
 
 mod absolute;
 mod bus;
+mod isochronous;
 mod model;
 mod parsing;
 mod serial;

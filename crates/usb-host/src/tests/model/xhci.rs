@@ -13,6 +13,12 @@
 //! one, a setup stage whose transfer type contradicts its data stage, an
 //! endpoint configured with the wrong type or interval, a doorbell rung on
 //! a halted endpoint, and a `SET_ADDRESS` software sent itself.
+//!
+//! An isochronous endpoint is served on a clock of 125-microsecond
+//! microframes, one TRB each interval, as a real controller's schedule
+//! does: a ring with nothing queued then gives a Ring Underrun (OUT) or
+//! Ring Overrun (IN) event and waits for its doorbell. Its TRBs must be
+//! Isoch TRBs with IOC and Start Isoch ASAP, and no longer than a packet.
 
 use std::collections::VecDeque;
 use std::format;
@@ -44,6 +50,13 @@ const TRANSACTION: u8 = 4;
 const TRB_ERROR: u8 = 5;
 const STALL: u8 = 6;
 const SHORT: u8 = 13;
+const RING_UNDERRUN: u8 = 14;
+const RING_OVERRUN: u8 = 15;
+/// Endpoint context types (Table 6-9).
+const ISOCH_OUT: u32 = 1;
+const ISOCH_IN: u32 = 5;
+/// A microframe, in nanoseconds.
+const MICROFRAME: u64 = 125_000;
 const CONTEXT_STATE: u8 = 19;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,6 +75,22 @@ struct Ep {
     max_packet: u32,
     dequeue: u64,
     cycle: bool,
+    /// An isochronous endpoint's interval, in microframes.
+    every: u64,
+    /// An isochronous endpoint that ran dry, waiting for its doorbell.
+    dry: bool,
+}
+
+/// What an isochronous endpoint of a device moved.
+#[derive(Clone, Debug, Default)]
+pub(in crate::tests) struct IsoTraffic {
+    /// OUT: every packet received, in order.
+    pub(in crate::tests) received: Vec<Vec<u8>>,
+    /// IN: how many packets were sent; packet `n` is `n`, then bytes
+    /// counting from it.
+    pub(in crate::tests) sent: usize,
+    /// Intervals that came with nothing queued.
+    pub(in crate::tests) dry: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +185,12 @@ pub(in crate::tests) struct Xhci {
     pub(in crate::tests) wedged: bool,
     /// Events written.
     pub(in crate::tests) events: u64,
+    /// Isochronous traffic, by device and endpoint address.
+    pub(in crate::tests) iso: std::collections::BTreeMap<(usize, u8), IsoTraffic>,
+    /// IN packets come this short of what was asked.
+    pub(in crate::tests) iso_short: usize,
+    /// The microframes served so far.
+    microframe: u64,
 }
 
 pub(in crate::tests) type Shared = Rc<RefCell<Xhci>>;
@@ -218,6 +253,9 @@ impl Xhci {
             mute: false,
             wedged: false,
             events: 0,
+            iso: std::collections::BTreeMap::new(),
+            iso_short: 0,
+            microframe: 0,
         }))
     }
 
@@ -565,7 +603,12 @@ impl Xhci {
             }
         }
         if self.cmd & 1 == 0 {
+            self.microframe = now / MICROFRAME;
             return;
+        }
+        while self.microframe < now / MICROFRAME {
+            self.microframe += 1;
+            self.tick_isochronous();
         }
         for slot in 1..=SLOTS {
             for dci in 2..32 {
@@ -645,6 +688,13 @@ impl Xhci {
                 self.violation(format!("doorbell rung for disabled endpoint {slot}/{dci}"));
                 return;
             }
+        }
+        if let Some(ep) = self.slots[slot].as_mut().map(|state| &mut state.eps[dci])
+            && is_isochronous(ep.kind)
+        {
+            // Served on the microframe clock, from its next interval.
+            ep.dry = false;
+            return;
         }
         self.run_endpoint(slot, dci);
     }
@@ -855,6 +905,7 @@ impl Xhci {
             max_packet,
             dequeue: dequeue & !0xF,
             cycle: true,
+            ..Ep::default()
         };
         for word in 0..3 {
             let value = self.context(input, 1, word);
@@ -889,6 +940,46 @@ impl Xhci {
             at += length;
         }
         None
+    }
+
+    /// Check an endpoint context's type and interval against the device's
+    /// endpoint descriptor.
+    fn check_endpoint(&mut self, device: usize, address: u8, speed: Speed, kind: u32, zeroth: u32) {
+        match self.endpoint_descriptor(device, address) {
+            Some((interval, attributes)) => {
+                let wanted = match (attributes & 3, address >> 7) {
+                    (3, 1) => 7,
+                    (2, 1) => 6,
+                    (2, 0) => 2,
+                    (1, 1) => ISOCH_IN,
+                    (1, 0) => ISOCH_OUT,
+                    _ => 0,
+                };
+                if kind != wanted {
+                    self.violation(format!("endpoint {address:#x} configured as type {kind}"));
+                }
+                // Table 6-12, worked the long way round.
+                let microframes = match speed {
+                    Speed::Low | Speed::Full if is_isochronous(wanted) => {
+                        (1 << u32::from(interval).saturating_sub(1)) * 8
+                    }
+                    Speed::Low | Speed::Full => u32::from(interval) * 8,
+                    Speed::High | Speed::Super => 1 << u32::from(interval).saturating_sub(1),
+                };
+                let exponent = (zeroth >> 16) & 0xFF;
+                if is_isochronous(wanted) && 1 << exponent != microframes {
+                    self.violation(format!(
+                        "isochronous endpoint {address:#x} every 2^{exponent} microframes, not {microframes}"
+                    ));
+                }
+                if wanted == 7 && !(1 << exponent <= microframes && microframes < 2 << exponent) {
+                    self.violation(format!(
+                        "endpoint {address:#x} polled every 2^{exponent} microframes, not {microframes}"
+                    ));
+                }
+            }
+            None => self.violation(format!("device {device} has no endpoint {address:#x}")),
+        }
     }
 
     fn configure(&mut self, slot: usize, input: u64, _control: u32) -> u8 {
@@ -928,33 +1019,10 @@ impl Xhci {
             let dequeue = self.read64(input + index * self.context_bytes() + 8);
             let kind = (second >> 3) & 7;
             let address = (dci / 2) as u8 | if dci % 2 == 1 { 0x80 } else { 0 };
-            match self.endpoint_descriptor(device, address) {
-                Some((interval, attributes)) => {
-                    let wanted = match (attributes & 3, dci % 2) {
-                        (3, 1) => 7,
-                        (2, 1) => 6,
-                        (2, 0) => 2,
-                        _ => 0,
-                    };
-                    if kind != wanted {
-                        self.violation(format!("endpoint {address:#x} configured as type {kind}"));
-                    }
-                    // Table 6-12, worked the long way round.
-                    let microframes = match speed {
-                        Speed::Low | Speed::Full => u32::from(interval) * 8,
-                        Speed::High | Speed::Super => 1 << u32::from(interval).saturating_sub(1),
-                    };
-                    let exponent = (zeroth >> 16) & 0xFF;
-                    if wanted == 7 && !(1 << exponent <= microframes && microframes < 2 << exponent)
-                    {
-                        self.violation(format!(
-                            "endpoint {address:#x} polled every 2^{exponent} microframes, not {microframes}"
-                        ));
-                    }
-                }
-                None => self.violation(format!("device {device} has no endpoint {address:#x}")),
-            }
-            if (second >> 1) & 3 != 3 {
+            self.check_endpoint(device, address, speed, kind, zeroth);
+            // Isochronous endpoints never retry: their error count is 0.
+            let errors = if is_isochronous(kind) { 0 } else { 3 };
+            if (second >> 1) & 3 != errors {
                 self.violation(format!(
                     "endpoint {address:#x} has error count {}",
                     (second >> 1) & 3
@@ -969,6 +1037,8 @@ impl Xhci {
                 max_packet: second >> 16,
                 dequeue: dequeue & !0xF,
                 cycle: true,
+                every: 1 << ((zeroth >> 16) & 0xFF).min(15),
+                dry: false,
             };
         }
         let output = self.slots[slot].as_ref().expect("found above").context;
@@ -1036,7 +1106,7 @@ impl Xhci {
                 return;
             };
             let ep = state.eps[dci];
-            if ep.state != EpState::Running {
+            if ep.state != EpState::Running || is_isochronous(ep.kind) {
                 return;
             }
             let device = state.device;
@@ -1219,6 +1289,86 @@ impl Xhci {
         };
         self.transfer_event(slot, dci, pointer, code, (asked - moved) as u32);
         true
+    }
+
+    /// One microframe: each running isochronous endpoint whose interval it
+    /// is moves a packet.
+    fn tick_isochronous(&mut self) {
+        for slot in 1..=SLOTS {
+            for dci in 2..32 {
+                let due = self.slots[slot].as_ref().is_some_and(|state| {
+                    let ep = state.eps[dci];
+                    ep.state == EpState::Running
+                        && is_isochronous(ep.kind)
+                        && !ep.dry
+                        && self.microframe.is_multiple_of(ep.every.max(1))
+                });
+                if due {
+                    self.run_iso(slot, dci);
+                }
+            }
+        }
+    }
+
+    /// One interval of isochronous endpoint `dci`: its next TRB moves a
+    /// packet, or there is none and the endpoint waits for its doorbell.
+    fn run_iso(&mut self, slot: usize, dci: usize) {
+        let Some(state) = self.slots[slot].as_ref() else {
+            return;
+        };
+        let ep = state.eps[dci];
+        let Some(device) = state.device else {
+            return;
+        };
+        let address = (dci / 2) as u8 | if dci % 2 == 1 { 0x80 } else { 0 };
+        let mut pointer = ep.dequeue;
+        let mut cycle = ep.cycle;
+        let Some((at, buffer, status, control)) = self.next_trb(&mut pointer, &mut cycle) else {
+            let code = if ep.kind == ISOCH_IN {
+                RING_OVERRUN
+            } else {
+                RING_UNDERRUN
+            };
+            self.iso.entry((device, address)).or_default().dry += 1;
+            if let Some(state) = self.slots[slot].as_mut() {
+                state.eps[dci].dry = true;
+            }
+            self.transfer_event(slot, dci, 0, code, 0);
+            return;
+        };
+        let asked = (status & 0x1_FFFF) as usize;
+        if (control >> 10) & 0x3F != 5 || control & (1 << 5) == 0 || control & (1 << 31) == 0 {
+            self.violation(format!("an isochronous TRB of {control:#x}"));
+        }
+        if asked > ep.max_packet as usize {
+            self.violation(format!("an isochronous TRB of {asked} bytes"));
+        }
+        let traffic = self.iso.entry((device, address)).or_default();
+        let (code, left) = if ep.kind == ISOCH_IN {
+            let n = traffic.sent;
+            traffic.sent += 1;
+            let moved = asked.saturating_sub(self.iso_short);
+            for i in 0..moved {
+                self.write8(buffer + i as u64, ((n + i) % 251) as u8);
+            }
+            let code = if moved < asked { SHORT } else { SUCCESS };
+            (code, (asked - moved) as u32)
+        } else {
+            let packet = (0..asked)
+                .map(|i| self.read8(buffer + i as u64))
+                .collect::<Vec<_>>();
+            self.iso
+                .entry((device, address))
+                .or_default()
+                .received
+                .push(packet);
+            (SUCCESS, 0)
+        };
+        if let Some(state) = self.slots[slot].as_mut() {
+            state.eps[dci].dequeue = pointer;
+            state.eps[dci].cycle = cycle;
+        }
+        self.transfer_event(slot, dci, at, code, left);
     }
 
     fn run_bulk(
@@ -1527,6 +1677,34 @@ pub(in crate::tests) fn super_mouse() -> Device {
     mouse.speed = Speed::Super;
     mouse.device_descriptor[7] = 9;
     mouse
+}
+
+/// Whether an endpoint context's type is isochronous.
+const fn is_isochronous(kind: u32) -> bool {
+    kind == ISOCH_IN || kind == ISOCH_OUT
+}
+
+/// A high-speed USB audio headset, as the call recorder's earphones are:
+/// a control interface, a microphone on interface 1 (isochronous IN 0x83,
+/// 24 bytes a microframe) and an earpiece on interface 2 (isochronous OUT
+/// 0x03, 48 bytes), each stream at alternate setting 1.
+pub(in crate::tests) fn headset() -> Device {
+    let configuration = vec![
+        9, 2, 75, 0, 3, 1, 0, 0x80, 50, //
+        9, 4, 0, 0, 0, 1, 1, 0x20, 0, //
+        9, 4, 1, 0, 0, 1, 2, 0x20, 0, //
+        9, 4, 1, 1, 1, 1, 2, 0x20, 0, //
+        7, 5, 0x83, 0x0D, 24, 0, 1, //
+        9, 4, 2, 0, 0, 1, 2, 0x20, 0, //
+        9, 4, 2, 1, 1, 1, 2, 0x20, 0, //
+        7, 5, 0x03, 0x0D, 48, 0, 1,
+    ];
+    super::device(
+        Speed::High,
+        super::device_descriptor(0, 64, 0x3302, 0x3b77, 0x0100),
+        configuration,
+        &[(1, "Ferrix"), (2, "Model Headset")],
+    )
 }
 
 fn pages_of(pages: &[u64]) -> std::collections::BTreeSet<u64> {

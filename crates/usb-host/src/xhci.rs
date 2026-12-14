@@ -45,10 +45,15 @@
 //! [`STREAM_BYTES`], of which at most four (`STREAM_QUEUED`) are ever queued or
 //! waiting to be taken, so no buffer is written while its bytes are held.
 //!
+//! # Isochronous endpoints
+//!
+//! A ring each, with one Isoch TRB an interval: `xhci/isochronous.rs`
+//! says how, and [`Host::open_iso`] what the program sees.
+//!
 //! # What is not here
 //!
-//! Bulk streams in the specification's sense (stream IDs), isochronous
-//! endpoints, power management of links and ports,
+//! Bulk streams in the specification's sense (stream IDs), a halted
+//! isochronous endpoint's recovery, power management of links and ports,
 //! more than one interrupter, more than one event ring segment, and
 //! `SuperSpeed` hubs. A bulk transfer moves at most a page.
 
@@ -58,6 +63,11 @@ use crate::host::{
 };
 use crate::usb::{Setup, Speed};
 use crate::{Clock, Dma, MILLISECOND, Parts, Registers};
+
+mod isochronous;
+
+use isochronous::Iso;
+pub use isochronous::MAX_ISOS;
 
 // ---------------------------------------------------------------------------
 // Capability registers (Table 5-9)
@@ -223,6 +233,8 @@ const CODE_TRANSACTION: u8 = 4;
 const CODE_STALL: u8 = 6;
 const CODE_NO_SLOTS: u8 = 9;
 const CODE_SHORT_PACKET: u8 = 13;
+const CODE_RING_UNDERRUN: u8 = 14;
+const CODE_RING_OVERRUN: u8 = 15;
 const CODE_STOPPED: u8 = 26;
 const CODE_STOPPED_SHORT: u8 = 28;
 
@@ -512,6 +524,7 @@ pub struct Controller<R, D, C> {
     pipes: [Option<Pipe>; MAX_PIPES],
     bulk: [Option<Bulk>; MAX_BULK],
     streams: [Option<Stream>; MAX_STREAMS],
+    isos: [Option<Iso>; MAX_ISOS],
     /// Packets taken off the event ring and not yet handed on.
     arrived: [Option<Packet>; ARRIVED],
     arrived_head: usize,
@@ -572,6 +585,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             pipes: [None; MAX_PIPES],
             bulk: [None; MAX_BULK],
             streams: [None; MAX_STREAMS],
+            isos: [None; MAX_ISOS],
             arrived: [None; ARRIVED],
             arrived_head: 0,
             arrived_len: 0,
@@ -921,6 +935,10 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                 CODE_SUCCESS if pointer != waiting.last => {}
                 _ => waiting.done = Some((code, left)),
             }
+            return;
+        }
+        if let Some(index) = self.iso_of(slot, dci) {
+            self.take_iso_transfer(index, pointer, code, left);
             return;
         }
         if let Some(index) = self.streams.iter().position(|stream| {
@@ -1744,7 +1762,7 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
         self.memory.barrier();
         // What the controller may still be reading is kept, for good: a
         // page it was not told to forget is not one to hand out again.
-        let mut pages = [None; 2 + 2 * MAX_PIPES + 3 * MAX_BULK + 2 * MAX_STREAMS];
+        let mut pages = [None; 2 + 2 * MAX_PIPES + 3 * MAX_BULK + 2 * MAX_STREAMS + 2 * MAX_ISOS];
         let mut count = 0;
         let mut note = |page: usize| {
             if let Some(entry) = pages.get_mut(count) {
@@ -1779,6 +1797,16 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
             {
                 note(stream.ring.page);
                 note(stream.buffers);
+                *entry = None;
+            }
+        }
+        for entry in &mut self.isos {
+            if let Some(iso) = entry
+                && iso.target.slot == id
+            {
+                for page in iso.pages() {
+                    note(page);
+                }
                 *entry = None;
             }
         }
@@ -2166,6 +2194,39 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
                 Err(Error::Timeout)
             }
         }
+    }
+
+    fn open_iso(
+        &mut self,
+        target: &Target,
+        endpoint: &Endpoint,
+        inward: bool,
+    ) -> Result<usize, Error> {
+        self.open_iso_endpoint(target, endpoint, inward)
+    }
+
+    fn iso_write(&mut self, iso: usize, packet: &[u8]) -> bool {
+        self.write_iso(iso, packet)
+    }
+
+    fn iso_room(&self, iso: usize) -> usize {
+        self.iso_room_of(iso)
+    }
+
+    fn iso_queued(&self, iso: usize) -> usize {
+        self.iso_queued_of(iso)
+    }
+
+    fn iso_read(&mut self, iso: usize, bytes: &mut [u8]) -> Option<usize> {
+        self.read_iso(iso, bytes)
+    }
+
+    fn iso_missed(&self, iso: usize) -> u32 {
+        self.iso_missed_of(iso)
+    }
+
+    fn close_iso(&mut self, iso: usize) {
+        self.close_iso_endpoint(iso);
     }
 
     fn close_bulk(&mut self, pair: usize) {
