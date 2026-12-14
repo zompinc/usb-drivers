@@ -14,7 +14,7 @@
 //! devices a DK board has on its bus:
 //!
 //! * [`host`]: what the bus asks of a controller, whichever it is;
-//! * [`ehci`]: that controller -- its reset, its two schedules, control
+//! * `ehci` (feature `ehci`): that controller -- its reset, its two schedules, control
 //!   transfers, and interrupt pipes polled every frame;
 //! * [`xhci`]: that one -- the hand-over from firmware, its rings, device
 //!   slots, and control, interrupt and bulk transfers;
@@ -50,6 +50,7 @@
 
 #[cfg(feature = "bus")]
 pub mod bus;
+#[cfg(feature = "ehci")]
 pub mod ehci;
 #[cfg(feature = "hid")]
 pub mod hid;
@@ -77,7 +78,7 @@ pub trait Registers {
     fn write32(&mut self, offset: u32, value: u32);
 }
 
-/// The memory the controller walks: [`ehci::AREA_BYTES`] bytes, or what
+/// The memory the controller walks: `ehci::AREA_BYTES` bytes, or what
 /// [`xhci::area_bytes`] says, that the program and the controller see alike,
 /// a page at a time wherever each page is.
 pub trait Dma {
