@@ -16,6 +16,9 @@ pub const TRB_BYTES: usize = 16;
 pub const SIZE_MASK: u32 = 0x00FF_FFFF;
 /// Word 2: the status field's shift.
 pub const STATUS_SHIFT: u32 = 28;
+/// A TRB's status: its isochronous interval went by before it ran, and
+/// nothing moved.
+pub const STATUS_MISSED_ISOC: u32 = 1;
 /// A TRB's status: a SETUP arrived before this control TRB could run.
 pub const STATUS_SETUP_PENDING: u32 = 2;
 
@@ -47,6 +50,12 @@ pub const CONTROL_STATUS2: u32 = 3 << TRBCTL_SHIFT;
 pub const CONTROL_STATUS3: u32 = 4 << TRBCTL_SHIFT;
 /// Control: the data stage.
 pub const CONTROL_DATA: u32 = 5 << TRBCTL_SHIFT;
+/// Isochronous: the first TRB of a service interval.
+pub const ISOCHRONOUS_FIRST: u32 = 6 << TRBCTL_SHIFT;
+/// Isochronous: a later TRB of the same interval, chained to the first.
+pub const ISOCHRONOUS: u32 = 7 << TRBCTL_SHIFT;
+/// A link to the TRB at its address: the end of a ring.
+pub const LINK: u32 = 8 << TRBCTL_SHIFT;
 
 /// A TRB, as the processor fills it or reads it back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -148,6 +148,12 @@ pub(crate) const DSTS_HIGHSPEED: u32 = 0;
 pub(crate) const DSTS_FULLSPEED: u32 = 1;
 /// The controller has halted.
 pub(crate) const DSTS_DEVCTRLHLT: u32 = 1 << 22;
+/// The (micro)frame number of the last start of frame, bits 3-16.
+pub(crate) const DSTS_SOFFN_SHIFT: u32 = 3;
+/// The fourteen bits of a (micro)frame number `DSTS` and an isochronous
+/// endpoint's transfer-not-ready event give; the event's top two bits
+/// count the times they wrapped.
+pub(crate) const FRAME_NUMBER_MASK: u32 = 0x3FFF;
 
 // DEPCMD.
 /// The command is running; set to start one.
@@ -170,16 +176,23 @@ pub(crate) const DEPCMD_SETSTALL: u32 = 0x04;
 pub(crate) const DEPCMD_CLEARSTALL: u32 = 0x05;
 /// Start Transfer.
 pub(crate) const DEPCMD_STARTTRANSFER: u32 = 0x06;
+/// Update Transfer: more TRBs for a started transfer.
+pub(crate) const DEPCMD_UPDATETRANSFER: u32 = 0x07;
 /// End Transfer.
 pub(crate) const DEPCMD_ENDTRANSFER: u32 = 0x08;
 /// Start New Configuration.
 pub(crate) const DEPCMD_DEPSTARTCFG: u32 = 0x09;
+/// A Start Transfer's status: the isochronous (micro)frame it named has
+/// already gone by.
+pub(crate) const DEPCMD_STATUS_BUS_EXPIRY: u8 = 2;
 
 // DEPCFG's parameter 0.
 /// The endpoint's transfer type's shift.
 pub(crate) const DEPCFG_EP_TYPE_SHIFT: u32 = 1;
 /// Control.
 pub(crate) const EP_TYPE_CONTROL: u32 = 0;
+/// Isochronous.
+pub(crate) const EP_TYPE_ISOCHRONOUS: u32 = 1;
 /// Bulk.
 pub(crate) const EP_TYPE_BULK: u32 = 2;
 /// Interrupt.
@@ -194,6 +207,9 @@ pub(crate) const DEPCFG_ACTION_MODIFY: u32 = 2 << 30;
 // DEPCFG's parameter 1.
 /// Write transfer complete events.
 pub(crate) const DEPCFG_XFER_COMPLETE_EN: u32 = 1 << 8;
+/// Write transfer in progress events: a TRB with IOC completed and the
+/// transfer goes on.
+pub(crate) const DEPCFG_XFER_IN_PROGRESS_EN: u32 = 1 << 9;
 /// Write transfer not ready events.
 pub(crate) const DEPCFG_XFER_NOT_READY_EN: u32 = 1 << 10;
 /// `bInterval` minus one's shift.

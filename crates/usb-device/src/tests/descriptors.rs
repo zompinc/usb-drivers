@@ -163,6 +163,7 @@ fn endpoint_lists_match_the_descriptors() {
             .iter()
             .map(|endpoint| {
                 let kind = match endpoint.kind {
+                    TransferKind::Isochronous => 1,
                     TransferKind::Bulk => 2,
                     TransferKind::Interrupt => 3,
                 };

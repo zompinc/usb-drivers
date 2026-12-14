@@ -33,6 +33,19 @@
 //! not whole packets, an IN data stage that stops on a full packet short of
 //! `wLength` without a zero-length packet, the address not in `DCFG` by the
 //! status stage of `SET_ADDRESS`.
+//!
+//! # Isochronous endpoints
+//!
+//! The bus also has a (micro)frame clock, which only the test moves
+//! ([`Model::iso_tick`]), and a host that polls each open isochronous
+//! endpoint once an interval. Until a transfer runs it writes one
+//! transfer-not-ready, carrying the frame; Start Transfer must name a frame
+//! still to come, or fails with bus expiry. A running transfer takes one
+//! TRB an interval, following the link TRB, and writes a transfer in
+//! progress event at each TRB with IOC. An interval that finds no TRB the
+//! controller owns leaves the transfer behind for good, as this model
+//! takes a real one to be: every TRB after it completes as missed, until
+//! End Transfer.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -49,14 +62,14 @@ use crate::regs::{
     DALEPENA, DCFG, DCFG_DEVADDR_MASK, DCFG_DEVADDR_SHIFT, DCFG_LPM_CAP, DCFG_SPEED_MASK, DCTL,
     DCTL_CSFTRST, DCTL_RUN_STOP, DCTL_U1_U2, DCTL_ULSTCHNGREQ_MASK, DEPCMD_CLEARSTALL,
     DEPCMD_CMDACT, DEPCMD_CMDIOC, DEPCMD_DEPSTARTCFG, DEPCMD_ENDTRANSFER, DEPCMD_SETEPCONFIG,
-    DEPCMD_SETSTALL, DEPCMD_SETTRANSFRESOURCE, DEPCMD_STARTTRANSFER, DEVTEN, DSTS, DSTS_DEVCTRLHLT,
-    GCTL, GCTL_PRTCAP_DEVICE, GCTL_PRTCAPDIR_MASK, GEVNTADRHI, GEVNTADRLO, GEVNTCOUNT, GEVNTSIZ,
-    GFLADJ, GFLADJ_30MHZ_MASK, GSNPSID, GSTS, GUSB2PHYCFG, GUSB2PHYCFG_SUSPHY,
-    GUSB2PHYCFG_U2_FREECLK_EXISTS,
+    DEPCMD_SETSTALL, DEPCMD_SETTRANSFRESOURCE, DEPCMD_STARTTRANSFER, DEPCMD_UPDATETRANSFER, DEVTEN,
+    DSTS, DSTS_DEVCTRLHLT, GCTL, GCTL_PRTCAP_DEVICE, GCTL_PRTCAPDIR_MASK, GEVNTADRHI, GEVNTADRLO,
+    GEVNTCOUNT, GEVNTSIZ, GFLADJ, GFLADJ_30MHZ_MASK, GSNPSID, GSTS, GUSB2PHYCFG,
+    GUSB2PHYCFG_SUSPHY, GUSB2PHYCFG_U2_FREECLK_EXISTS,
 };
 use crate::trb::{
-    CHN, CONTROL_DATA, CONTROL_SETUP, CONTROL_STATUS2, CONTROL_STATUS3, HWO, SIZE_MASK, TRB_BYTES,
-    TRBCTL_MASK,
+    CHN, CONTROL_DATA, CONTROL_SETUP, CONTROL_STATUS2, CONTROL_STATUS3, HWO, IOC,
+    ISOCHRONOUS_FIRST, LINK, SIZE_MASK, STATUS_MISSED_ISOC, TRB_BYTES, TRBCTL_MASK,
 };
 use crate::{Clock, Dma, MILLISECOND, Registers};
 
@@ -84,6 +97,7 @@ pub(super) const ABL_EVENTS: u64 = 0xF8CD_D000;
 
 /// The event codes the model writes.
 const XFER_COMPLETE: u32 = 1;
+const XFER_IN_PROGRESS: u32 = 2;
 const XFER_NOT_READY: u32 = 3;
 const COMMAND_COMPLETE: u32 = 7;
 const DISCONNECT: u32 = 0;
@@ -94,6 +108,10 @@ const NOT_READY_DATA: u32 = 1;
 const NOT_READY_STATUS: u32 = 2;
 /// An endpoint event's status for a short packet.
 const SHORT: u32 = 2;
+/// A transfer in progress event's status for a missed interval.
+const MISSED_ISOC: u32 = 8;
+/// A Start Transfer's status for a frame gone by.
+const BUS_EXPIRY: u32 = 2;
 
 /// How long the core's soft reset takes.
 const RESET_TIME: u64 = 20 * MILLISECOND;
@@ -132,12 +150,30 @@ struct Physical {
     /// `DEPCMDPAR0`, `PAR1`, `PAR2`.
     parameters: [u32; 3],
     command: u32,
+    /// Isochronous: the frame a started transfer begins at, until then.
+    iso_start: Option<u32>,
+    /// Isochronous: the TRB the transfer takes next.
+    iso_pointer: u64,
+    /// Isochronous: an interval found no TRB, so every TRB after is late.
+    iso_late: bool,
+    /// Isochronous: a transfer-not-ready was written since the last End
+    /// Transfer.
+    iso_not_ready: bool,
 }
 
 impl Physical {
     fn max_packet(&self) -> usize {
         self.config
             .map_or(0, |(p0, _)| ((p0 >> 3) & 0x7FF) as usize)
+    }
+
+    fn is_isochronous(&self) -> bool {
+        self.config.is_some_and(|(p0, _)| (p0 >> 1) & 3 == 1)
+    }
+
+    /// Its interval in (micro)frames.
+    fn interval(&self) -> u32 {
+        self.config.map_or(1, |(_, p1)| 1 << ((p1 >> 16) & 0xF))
     }
 }
 
@@ -223,6 +259,17 @@ pub(super) struct Model {
     /// Each IN endpoint's read in progress on the host, and those done.
     pub(super) in_partial: [Vec<u8>; 8],
     pub(super) in_reads: [Vec<Vec<u8>>; 8],
+    /// The (micro)frame number.
+    pub(super) frame: u32,
+    /// A bit per physical endpoint whose isochronous stream the host polls.
+    pub(super) iso_open: u8,
+    /// Intervals of each endpoint the host polled and nothing moved.
+    pub(super) iso_lost: [u32; 8],
+    /// A status for the command being run to end with.
+    command_status: u32,
+    /// How many isochronous Start Transfers to fail with bus expiry, as a
+    /// controller does when the frame named went by before it got there.
+    pub(super) expire_starts: u32,
 }
 
 pub(super) type Shared = Rc<RefCell<Model>>;
@@ -271,6 +318,11 @@ impl Model {
             out_packets: Default::default(),
             in_partial: Default::default(),
             in_reads: Default::default(),
+            frame: 0x3FF0,
+            iso_open: 0,
+            iso_lost: [0; 8],
+            command_status: 0,
+            expire_starts: 0,
         }))
     }
 
@@ -477,7 +529,8 @@ impl Model {
             DEVTEN => self.devten,
             DSTS => {
                 let speed = u32::from(!self.high_speed);
-                speed | if self.halted() { DSTS_DEVCTRLHLT } else { 0 }
+                let frame = (self.frame & 0x3FFF) << 3;
+                speed | frame | if self.halted() { DSTS_DEVCTRLHLT } else { 0 }
             }
             DALEPENA => self.dalepena,
             0xC800..=0xC87F => {
@@ -651,6 +704,7 @@ impl Model {
             return;
         }
         let parameters = self.endpoints[index].parameters;
+        self.command_status = 0;
         let resource = match value & 0xF {
             DEPCMD_DEPSTARTCFG => self.start_config(physical, value),
             DEPCMD_SETEPCONFIG => self.set_config(physical, parameters),
@@ -661,7 +715,11 @@ impl Model {
                 self.endpoints[index].resource_ready = true;
                 0
             }
+            DEPCMD_STARTTRANSFER if self.endpoints[index].is_isochronous() => {
+                self.start_isochronous(physical, value, parameters)
+            }
             DEPCMD_STARTTRANSFER => self.start_transfer(physical, parameters),
+            DEPCMD_UPDATETRANSFER => self.update_transfer(physical, value),
             DEPCMD_ENDTRANSFER => self.end_transfer(physical, value),
             DEPCMD_SETSTALL => {
                 self.endpoints[index].stalled = true;
@@ -677,8 +735,9 @@ impl Model {
                 0
             }
         };
-        self.endpoints[index].command =
-            (value & !DEPCMD_CMDACT & 0xFFFF) | (u32::from(resource) << 16);
+        self.endpoints[index].command = (value & !DEPCMD_CMDACT & 0x0FFF)
+            | (self.command_status << 12)
+            | (u32::from(resource) << 16);
     }
 
     fn start_config(&mut self, physical: u8, value: u32) -> u8 {
@@ -709,7 +768,14 @@ impl Model {
                 physical.is_multiple_of(2) || (p0 >> 17) & 0x1F == u32::from(physical >> 1),
                 "an IN endpoint's FIFO is not its number",
             ),
-            (p1 & (1 << 8) != 0, "no transfer complete events"),
+            (
+                (p0 >> 1) & 3 == 1 || p1 & (1 << 8) != 0,
+                "no transfer complete events",
+            ),
+            (
+                (p0 >> 1) & 3 != 1 || p1 & (3 << 9) == 3 << 9,
+                "an isochronous endpoint without transfer in progress and not-ready events",
+            ),
             (
                 physical >= 2 || p1 & (1 << 10) != 0,
                 "endpoint 0 without transfer-not-ready events",
@@ -794,10 +860,83 @@ impl Model {
             ));
         }
         self.endpoints[index].transfer = None;
+        self.endpoints[index].iso_start = None;
+        self.endpoints[index].iso_late = false;
+        self.endpoints[index].iso_not_ready = false;
         if value & DEPCMD_CMDIOC != 0 {
             self.post_endpoint(physical, COMMAND_COMPLETE, 0, DEPCMD_ENDTRANSFER << 8);
         }
         0
+    }
+
+    /// Start Transfer on an isochronous endpoint: the frame to begin at is
+    /// in the command's parameter field, and must be still to come.
+    fn start_isochronous(&mut self, physical: u8, value: u32, parameters: [u32; 3]) -> u8 {
+        let resource = 0x20 + physical;
+        let start = (value >> 16) & 0xFFFF;
+        let ahead = start.wrapping_sub(self.frame) & 0xFFFF;
+        if ahead == 0 || ahead >= 0x8000 || self.expire_starts > 0 {
+            self.expire_starts = self.expire_starts.saturating_sub(1);
+            self.command_status = BUS_EXPIRY;
+            return resource;
+        }
+        let _ = self.start_transfer(physical, [parameters[0], parameters[1], 0]);
+        let index = usize::from(physical);
+        let address = (u64::from(parameters[0]) << 32) | u64::from(parameters[1]);
+        self.endpoints[index].iso_start = Some(start);
+        self.endpoints[index].iso_pointer = address;
+        self.endpoints[index].iso_late = false;
+        resource
+    }
+
+    /// Update Transfer: the driver gave more TRBs to a started transfer.
+    fn update_transfer(&mut self, physical: u8, value: u32) -> u8 {
+        let index = usize::from(physical);
+        let endpoint = self.endpoints[index];
+        let resource = ((value >> 16) & 0x7F) as u8;
+        if endpoint.transfer.is_none() {
+            self.violation(format!(
+                "physical {physical}: Update Transfer with none started"
+            ));
+        } else if resource != endpoint.resource {
+            self.violation(format!(
+                "physical {physical}: Update Transfer with resource {resource}"
+            ));
+        }
+        let pointer = endpoint.iso_pointer;
+        self.check_ring(physical, pointer);
+        0
+    }
+
+    /// The TRBs an isochronous transfer is given from `address` on, as the
+    /// controller reads them: each it owns clean, with its IN data.
+    fn check_ring(&mut self, physical: u8, mut address: u64) {
+        for _ in 0..32 {
+            let Some(offset) = self.translate(address) else {
+                return;
+            };
+            self.check_clean(offset, TRB_BYTES, true, "a TRB");
+            let trb = self.read_trb(address);
+            if trb.2 & HWO == 0 {
+                return;
+            }
+            if trb.2 & TRBCTL_MASK == LINK {
+                address = trb.0;
+                continue;
+            }
+            if trb.2 & TRBCTL_MASK != ISOCHRONOUS_FIRST {
+                self.violation(format!(
+                    "physical {physical}: an isochronous TRB {:#x}",
+                    trb.2
+                ));
+            }
+            if physical % 2 == 1
+                && let Some(buffer) = self.translate_quiet(trb.0)
+            {
+                self.check_clean(buffer, (trb.1 & SIZE_MASK) as usize, false, "IN data");
+            }
+            address += TRB_BYTES as u64;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -843,6 +982,7 @@ impl Model {
             .map_or(0, |(_, p1)| p1);
         let enabled = match kind {
             XFER_COMPLETE => enables & (1 << 8) != 0,
+            XFER_IN_PROGRESS => enables & (1 << 9) != 0,
             XFER_NOT_READY => enables & (1 << 10) != 0,
             _ => true,
         };
@@ -860,6 +1000,10 @@ impl Model {
     }
 
     /// Whether the interrupt line is asserted.
+    pub(super) fn dalepena_bits(&self) -> u32 {
+        self.dalepena
+    }
+
     pub(super) fn interrupt(&self) -> bool {
         self.event_count > 0 && self.gevntsiz & (1 << 31) == 0
     }
@@ -1118,6 +1262,106 @@ impl Model {
     }
 
     // -----------------------------------------------------------------------
+    // The host: isochronous
+    // -----------------------------------------------------------------------
+
+    /// One (micro)frame goes by: the host polls each open isochronous
+    /// endpoint whose interval it is.
+    pub(super) fn iso_tick(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+        for physical in 2..8 {
+            let endpoint = self.endpoints[physical];
+            let polled = self.iso_open & (1 << physical) != 0
+                && endpoint.is_isochronous()
+                && self.dalepena & (1 << physical) != 0
+                && self.attached
+                && self.frame.is_multiple_of(endpoint.interval());
+            if polled {
+                self.iso_interval(physical);
+            }
+        }
+    }
+
+    /// The host's packet for an isochronous OUT endpoint, one an interval.
+    pub(super) fn iso_send(&mut self, physical: usize, packet: &[u8]) {
+        self.out_packets[physical].push_back(packet.to_vec());
+    }
+
+    /// An interval of `physical` in which nothing moved: an OUT packet is
+    /// lost with it.
+    fn iso_lose(&mut self, physical: usize) {
+        self.iso_lost[physical] += 1;
+        if physical.is_multiple_of(2) {
+            let _ = self.out_packets[physical].pop_front();
+        }
+    }
+
+    fn iso_interval(&mut self, physical: usize) {
+        let endpoint = self.endpoints[physical];
+        if endpoint.transfer.is_none() {
+            if !endpoint.iso_not_ready {
+                self.endpoints[physical].iso_not_ready = true;
+                self.post_endpoint(physical as u8, XFER_NOT_READY, 0, self.frame & 0xFFFF);
+            }
+            self.iso_lose(physical);
+            return;
+        }
+        if let Some(start) = endpoint.iso_start {
+            let ahead = start.wrapping_sub(self.frame) & 0xFFFF;
+            if ahead != 0 && ahead < 0x8000 {
+                self.iso_lose(physical);
+                return;
+            }
+            self.endpoints[physical].iso_start = None;
+        }
+        let mut address = endpoint.iso_pointer;
+        let mut trb = self.read_trb(address);
+        if trb.2 & HWO != 0 && trb.2 & TRBCTL_MASK == LINK {
+            address = trb.0;
+            trb = self.read_trb(address);
+        }
+        if trb.2 & HWO == 0 {
+            self.endpoints[physical].iso_pointer = address;
+            self.endpoints[physical].iso_late = true;
+            self.iso_lose(physical);
+            return;
+        }
+        let size = (trb.1 & SIZE_MASK) as usize;
+        let late = self.endpoints[physical].iso_late;
+        let left = if late {
+            self.iso_lose(physical);
+            size
+        } else if physical % 2 == 1 {
+            let data = self.device_read(trb.0, size);
+            self.in_reads[physical].push(data);
+            0
+        } else {
+            let packet = self.out_packets[physical].pop_front().unwrap_or_default();
+            if packet.len() > size {
+                self.violation(format!(
+                    "an isochronous packet of {} past a TRB of {size}",
+                    packet.len()
+                ));
+            }
+            let length = packet.len().min(size);
+            self.device_write(trb.0, &packet[..length]);
+            size - length
+        };
+        let status = if late { STATUS_MISSED_ISOC } else { 0 };
+        self.finish_trb(address, left, status);
+        self.endpoints[physical].iso_pointer = address + TRB_BYTES as u64;
+        if trb.2 & IOC != 0 {
+            let status = if late { MISSED_ISOC } else { 0 };
+            self.post_endpoint(
+                physical as u8,
+                XFER_IN_PROGRESS,
+                status,
+                self.frame & 0xFFFF,
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // The host: bulk and interrupt
     // -----------------------------------------------------------------------
 
@@ -1133,6 +1377,9 @@ impl Model {
 
     fn advance_endpoint(&mut self, physical: usize) -> bool {
         let endpoint = self.endpoints[physical];
+        if endpoint.is_isochronous() {
+            return false;
+        }
         let Some(address) = endpoint.transfer else {
             return false;
         };

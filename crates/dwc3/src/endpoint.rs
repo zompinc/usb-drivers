@@ -1,4 +1,5 @@
-//! The endpoints a configuration enables: bulk and interrupt, IN and OUT.
+//! The endpoints a configuration enables: bulk and interrupt, IN and OUT,
+//! here, and the isochronous ones' rings in `isochronous`.
 //!
 //! # One transfer at a time
 //!
@@ -34,14 +35,17 @@
 use ferrix_usb_device::{EndpointInfo, Function, TransferKind};
 
 use crate::controller::{Controller, Notice};
+use crate::isochronous::{Ring, Run};
 use crate::layout::{
-    ENDPOINT_BYTES, ENDPOINT_TRB_BYTES, MAX_ENDPOINTS, endpoint_buffer, endpoint_trbs,
+    ENDPOINT_BYTES, ENDPOINT_TRB_BYTES, ISO_PACKET_BYTES, MAX_ENDPOINTS, endpoint_buffer,
+    endpoint_trbs,
 };
 use crate::regs::{
     DALEPENA, DEPCFG_BINTERVAL_M1_SHIFT, DEPCFG_EP_NUMBER_SHIFT, DEPCFG_EP_TYPE_SHIFT,
-    DEPCFG_FIFO_NUMBER_SHIFT, DEPCFG_MAX_PACKET_SHIFT, DEPCFG_XFER_COMPLETE_EN, DEPCMD_CLEARSTALL,
-    DEPCMD_DEPSTARTCFG, DEPCMD_ENDTRANSFER, DEPCMD_PARAM_SHIFT, DEPCMD_SETEPCONFIG,
-    DEPCMD_SETSTALL, DEPCMD_SETTRANSFRESOURCE, EP_TYPE_BULK, EP_TYPE_INTERRUPT,
+    DEPCFG_FIFO_NUMBER_SHIFT, DEPCFG_MAX_PACKET_SHIFT, DEPCFG_XFER_COMPLETE_EN,
+    DEPCFG_XFER_IN_PROGRESS_EN, DEPCFG_XFER_NOT_READY_EN, DEPCMD_CLEARSTALL, DEPCMD_DEPSTARTCFG,
+    DEPCMD_ENDTRANSFER, DEPCMD_PARAM_SHIFT, DEPCMD_SETEPCONFIG, DEPCMD_SETSTALL,
+    DEPCMD_SETTRANSFRESOURCE, EP_TYPE_BULK, EP_TYPE_INTERRUPT, EP_TYPE_ISOCHRONOUS,
 };
 use crate::trb::{CHN, IOC, ISP_IMI, LST, NORMAL, TRB_BYTES, Trb};
 use crate::{Clock, Dma, Error, Registers};
@@ -61,7 +65,7 @@ pub(crate) enum Transfer {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Endpoint {
     /// What the configuration says it is, while it is enabled.
-    info: Option<EndpointInfo>,
+    pub(crate) info: Option<EndpointInfo>,
     transfer: Transfer,
     /// The resource index of the transfer started.
     resource: u8,
@@ -74,6 +78,9 @@ pub(crate) struct Endpoint {
     /// OUT: the bytes of the last packet, and how many have been read.
     received: usize,
     taken: usize,
+    /// An isochronous endpoint's ring, which it uses instead of all the
+    /// above but `info`.
+    pub(crate) ring: Ring,
 }
 
 impl Endpoint {
@@ -88,14 +95,17 @@ impl Endpoint {
             fill: 0,
             received: 0,
             taken: 0,
+            ring: Ring::new(),
         }
     }
 
-    /// The bytes the ring holds: a page for bulk, a packet for interrupt.
+    /// The bytes the ring holds: a page for bulk, a packet for interrupt,
+    /// and none for isochronous, which has a ring of its own.
     fn capacity(info: &EndpointInfo) -> usize {
         match info.kind {
             TransferKind::Bulk => ENDPOINT_BYTES,
             TransferKind::Interrupt => usize::from(info.max_packet).min(ENDPOINT_BYTES),
+            TransferKind::Isochronous => 0,
         }
     }
 }
@@ -108,14 +118,14 @@ pub(crate) const fn physical(address: u8) -> u8 {
 
 impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     /// The slot of the enabled endpoint with `address`.
-    fn slot(&self, address: u8) -> Option<usize> {
+    pub(crate) fn slot(&self, address: u8) -> Option<usize> {
         self.endpoints
             .iter()
             .position(|endpoint| endpoint.info.is_some_and(|info| info.address == address))
     }
 
     /// The slot of the enabled endpoint on `physical`.
-    fn slot_of_physical(&self, number: u8) -> Option<usize> {
+    pub(crate) fn slot_of_physical(&self, number: u8) -> Option<usize> {
         self.endpoints.iter().position(|endpoint| {
             endpoint
                 .info
@@ -123,11 +133,11 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         })
     }
 
-    fn endpoint(&self, slot: usize) -> Endpoint {
+    pub(crate) fn endpoint(&self, slot: usize) -> Endpoint {
         self.endpoints.get(slot).copied().unwrap_or(Endpoint::new())
     }
 
-    fn set_endpoint(&mut self, slot: usize, endpoint: Endpoint) {
+    pub(crate) fn set_endpoint(&mut self, slot: usize, endpoint: Endpoint) {
         if let Some(place) = self.endpoints.get_mut(slot) {
             *place = endpoint;
         }
@@ -154,7 +164,10 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             return Ok(0);
         };
         let mut endpoint = self.endpoint(slot);
-        let Some(info) = endpoint.info.filter(EndpointInfo::is_in) else {
+        let Some(info) = endpoint
+            .info
+            .filter(|info| info.is_in() && info.kind != TransferKind::Isochronous)
+        else {
             return Ok(0);
         };
         let capacity = Endpoint::capacity(&info);
@@ -252,6 +265,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let Some(info) = endpoint.info else {
             return Ok(());
         };
+        if info.kind == TransferKind::Isochronous {
+            return self.iso_kick(slot);
+        }
         if endpoint.halted || endpoint.transfer != Transfer::Idle {
             return Ok(());
         }
@@ -367,6 +383,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             return Ok(());
         };
         let mut endpoint = self.endpoint(slot);
+        if command == DEPCMD_ENDTRANSFER && matches!(endpoint.ring.run, Run::Ending { .. }) {
+            return self.iso_ended(slot);
+        }
         if command != DEPCMD_ENDTRANSFER || endpoint.transfer != Transfer::Ending {
             return Ok(());
         }
@@ -387,6 +406,13 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             return Ok(());
         };
         let mut endpoint = self.endpoint(slot);
+        if endpoint
+            .info
+            .is_some_and(|info| info.kind == TransferKind::Isochronous)
+        {
+            // An isochronous endpoint has no halt (USB 2.0 §9.4.5).
+            return Ok(());
+        }
         let number = physical(address);
         if let Transfer::Busy(_) = endpoint.transfer {
             self.end_transfer(number, endpoint.resource)?;
@@ -416,15 +442,40 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         if value == 0 {
             return Ok(());
         }
-        let list = function.endpoints();
-        if list.len() > MAX_ENDPOINTS {
+        if function.endpoints().len() > MAX_ENDPOINTS {
             return Err(Error::Endpoints);
         }
         let _ = self.command(0, DEPCMD_DEPSTARTCFG | (2 << DEPCMD_PARAM_SHIFT), [0; 3])?;
-        for (slot, info) in list.iter().enumerate() {
+        self.resources = 0;
+        self.reconcile(function)
+    }
+
+    /// Bring the enabled endpoints in line with the function's list, after
+    /// a configuration or an alternate setting: an endpoint no longer
+    /// listed is taken down, with what waited on it, and one newly listed
+    /// is brought up in a free slot. One in both is left as it is.
+    pub(crate) fn reconcile<F: Function>(&mut self, function: &F) -> Result<(), Error> {
+        let list = function.endpoints();
+        for slot in 0..MAX_ENDPOINTS {
+            let stale = self
+                .endpoint(slot)
+                .info
+                .is_some_and(|info| !list.contains(&info));
+            if stale {
+                self.deactivate(slot);
+            }
+        }
+        for info in list {
+            if self.slot(info.address).is_some() {
+                continue;
+            }
+            let free = (0..MAX_ENDPOINTS).find(|&slot| self.endpoint(slot).info.is_none());
+            let Some(slot) = free else {
+                return Err(Error::Endpoints);
+            };
             self.enable(slot, *info)?;
         }
-        for slot in 0..list.len() {
+        for slot in 0..MAX_ENDPOINTS {
             self.kick(slot)?;
         }
         Ok(())
@@ -433,23 +484,41 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     /// `DEPCFG`, a transfer resource and `DALEPENA` for one endpoint.
     fn enable(&mut self, slot: usize, info: EndpointInfo) -> Result<(), Error> {
         let number = physical(info.address);
+        let isochronous = info.kind == TransferKind::Isochronous;
+        if isochronous && usize::from(info.max_packet) > ISO_PACKET_BYTES {
+            return Err(Error::Endpoints);
+        }
         let kind = match info.kind {
             TransferKind::Bulk => EP_TYPE_BULK,
             TransferKind::Interrupt => EP_TYPE_INTERRUPT,
+            TransferKind::Isochronous => EP_TYPE_ISOCHRONOUS,
         };
         let mut parameter0 = (kind << DEPCFG_EP_TYPE_SHIFT)
             | (u32::from(info.max_packet) << DEPCFG_MAX_PACKET_SHIFT);
         if info.is_in() {
             parameter0 |= u32::from(number >> 1) << DEPCFG_FIFO_NUMBER_SHIFT;
         }
-        let mut parameter1 =
-            DEPCFG_XFER_COMPLETE_EN | (u32::from(number) << DEPCFG_EP_NUMBER_SHIFT);
+        // An isochronous ring never ends but to restart, so it needs the
+        // events of a transfer going on and of a host waiting, as Linux
+        // enables them, and none of one completing.
+        let events = if isochronous {
+            DEPCFG_XFER_IN_PROGRESS_EN | DEPCFG_XFER_NOT_READY_EN
+        } else {
+            DEPCFG_XFER_COMPLETE_EN
+        };
+        let mut parameter1 = events | (u32::from(number) << DEPCFG_EP_NUMBER_SHIFT);
         if info.interval > 0 {
             let interval = u32::from(info.interval - 1).min(13);
             parameter1 |= interval << DEPCFG_BINTERVAL_M1_SHIFT;
         }
         let _ = self.command(number, DEPCMD_SETEPCONFIG, [parameter0, parameter1, 0])?;
-        let _ = self.command(number, DEPCMD_SETTRANSFRESOURCE, [1, 0, 0])?;
+        // One transfer resource per endpoint per configuration, as Linux
+        // allocates them: an endpoint an alternate setting brings back has
+        // its own still.
+        if self.resources & (1 << number) == 0 {
+            let _ = self.command(number, DEPCMD_SETTRANSFRESOURCE, [1, 0, 0])?;
+            self.resources |= 1 << number;
+        }
         let active = self.load(DALEPENA) | (1 << number);
         self.store(DALEPENA, active);
         self.set_endpoint(
@@ -459,28 +528,40 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                 ..Endpoint::new()
             },
         );
+        if isochronous {
+            self.iso_prepare(slot)?;
+        }
         Ok(())
     }
 
     /// End every endpoint's transfer, clear its stall, and disable it.
     pub(crate) fn deactivate_endpoints(&mut self) {
         for slot in 0..MAX_ENDPOINTS {
-            let endpoint = self.endpoint(slot);
-            let Some(info) = endpoint.info else {
-                continue;
-            };
-            let number = physical(info.address);
-            if let Transfer::Busy(_) = endpoint.transfer {
-                self.end_transfer_now(number, endpoint.resource);
-            }
-            if endpoint.halted {
-                // A stall the host set outlives the configuration in the
-                // controller; Linux clears them all at a reset.
-                let _ = self.command(number, DEPCMD_CLEARSTALL, [0; 3]);
-            }
-            let active = self.load(DALEPENA) & !(1 << number);
-            self.store(DALEPENA, active);
-            self.set_endpoint(slot, Endpoint::new());
+            self.deactivate(slot);
         }
+    }
+
+    /// End the transfer of the endpoint in `slot`, clear its stall, and
+    /// disable it.
+    fn deactivate(&mut self, slot: usize) {
+        let endpoint = self.endpoint(slot);
+        let Some(info) = endpoint.info else {
+            return;
+        };
+        let number = physical(info.address);
+        if let Transfer::Busy(_) = endpoint.transfer {
+            self.end_transfer_now(number, endpoint.resource);
+        }
+        if let Run::Started(resource) = endpoint.ring.run {
+            self.end_transfer_now(number, resource);
+        }
+        if endpoint.halted {
+            // A stall the host set outlives the configuration in the
+            // controller; Linux clears them all at a reset.
+            let _ = self.command(number, DEPCMD_CLEARSTALL, [0; 3]);
+        }
+        let active = self.load(DALEPENA) & !(1 << number);
+        self.store(DALEPENA, active);
+        self.set_endpoint(slot, Endpoint::new());
     }
 }

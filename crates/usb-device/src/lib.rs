@@ -25,7 +25,10 @@
 //! # What is not here
 //!
 //! Super speed (no BOS descriptor; `bcdUSB` says 2.0), remote wakeup, test
-//! modes, alternate settings other than 0, and any function but the one.
+//! modes, and any function but the one. [`standard`] answers only alternate
+//! setting 0; a function with more, as an audio function's streaming
+//! interfaces have, answers `SET_INTERFACE` itself with
+//! [`Effect::Interface`].
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -92,6 +95,16 @@ pub enum Effect {
         /// Halt it, rather than clear the halt.
         halted: bool,
     },
+    /// The function switched an interface to another alternate setting, so
+    /// [`Function::endpoints`] has changed: enable the endpoints it lists
+    /// now and the controller has not, and disable the ones it no longer
+    /// lists. Endpoints in both stay as they are.
+    Interface {
+        /// `bInterfaceNumber`.
+        interface: u8,
+        /// `bAlternateSetting`.
+        alternate: u8,
+    },
 }
 
 /// What an OUT data stage's bytes were worth.
@@ -103,13 +116,16 @@ pub enum Status {
     Stall,
 }
 
-/// An endpoint's transfer type, for the two a configuration here enables.
+/// An endpoint's transfer type, for the three a configuration here enables.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TransferKind {
     /// Bulk.
     Bulk,
     /// Interrupt.
     Interrupt,
+    /// Isochronous: a packet each service interval, never retried, as an
+    /// audio stream and its feedback are.
+    Isochronous,
 }
 
 /// An endpoint a configuration enables, as its descriptor gives it.
@@ -121,8 +137,9 @@ pub struct EndpointInfo {
     pub kind: TransferKind,
     /// `wMaxPacketSize`.
     pub max_packet: u16,
-    /// `bInterval`, as the descriptor has it: frames at full speed, a power
-    /// of two of microframes at high speed; 0 for bulk.
+    /// `bInterval`, as the descriptor has it: frames at full speed for
+    /// interrupt, otherwise a power of two of frames (full speed) or
+    /// microframes (high speed); 0 for bulk.
     pub interval: u8,
 }
 

@@ -230,6 +230,10 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                 self.configure(value, function)
             }
             Effect::Halt { endpoint, halted } => self.halt(endpoint, halted),
+            Effect::Interface { .. } => {
+                notice.interface = true;
+                self.reconcile(function)
+            }
         };
         if let Err(error) = done {
             self.ep0_stall_and_restart()?;
