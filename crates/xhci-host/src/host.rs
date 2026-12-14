@@ -1,6 +1,6 @@
 //! What the bus asks of a host controller, whichever kind it is.
 //!
-//! [`crate::bus::Bus`] enumerates devices, walks hubs and reads reports the
+//! `bus::Bus` (feature `bus`) enumerates devices, walks hubs and reads reports the
 //! same way behind every controller; what differs is who schedules a
 //! transfer and who gives a device its address. EHCI leaves both to
 //! software: the bus sends `SET_ADDRESS` itself, and a transfer is a queue
