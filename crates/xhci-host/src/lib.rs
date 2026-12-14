@@ -18,7 +18,7 @@
 //!   transfers, and interrupt pipes polled every frame;
 //! * [`xhci`]: that one -- the hand-over from firmware, its rings, device
 //!   slots, and control, interrupt and bulk transfers;
-//! * [`storage`]: a disk over the bulk-only transport;
+//! * `storage` (feature `storage`): a disk over the bulk-only transport;
 //! * [`usb`]: the standard requests and descriptors;
 //! * [`hub`]: the hub class's requests and port status;
 //! * `hid` (feature `hid`): the boot protocol's reports, and the events
@@ -56,6 +56,7 @@ pub mod hid;
 pub mod host;
 pub mod hub;
 pub mod report;
+#[cfg(feature = "storage")]
 pub mod storage;
 pub mod usb;
 #[cfg(feature = "hid")]
