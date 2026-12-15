@@ -1,0 +1,421 @@
+//! USB Audio Class 2.0 devices as a host drives them: a headset's
+//! microphone and earpiece, which the call recorder bridges to the phone.
+//!
+//! 1. [`Headset::parse`] reads the configuration: the audio control
+//!    interface's clock sources, terminals and feature units, and each
+//!    streaming interface's alternate settings. For each direction it takes
+//!    the first setting with 16-bit samples and an isochronous endpoint.
+//! 1. [`set_sample_rate`] sets each stream's clock source, 48 kHz for the
+//!    call recorder; [`set_mute`] unmutes its feature unit, if it has one.
+//! 1. The host opens each stream's isochronous endpoint, then
+//!    [`set_interface`] selects its alternate setting, and the device
+//!    starts moving samples: [`Stream::frames_per_interval`] each interval,
+//!    as the endpoint is synchronous to the host's frames.
+//!
+//! From the USB Device Class Definition for Audio Devices, release 2.0.
+
+/// A request to the device: `bmRequestType`, `bRequest`, `wValue`,
+/// `wIndex`; `wLength` is the data's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Request {
+    /// `bmRequestType`.
+    pub request_type: u8,
+    /// `bRequest`.
+    pub request: u8,
+    /// `wValue`.
+    pub value: u16,
+    /// `wIndex`.
+    pub index: u16,
+}
+
+/// Class, to an interface (or an entity in it), host to device.
+const CLASS_OUT: u8 = 0x21;
+/// Class, to an interface, device to host.
+const CLASS_IN: u8 = 0xA1;
+/// The CUR attribute (A.14).
+const CUR: u8 = 0x01;
+/// A clock source's sampling frequency control (A.17.1).
+const SAMPLING_FREQUENCY: u16 = 0x01;
+/// A feature unit's mute control (A.17.7).
+const MUTE: u16 = 0x01;
+
+/// `CS_INTERFACE` (A.4).
+const CS_INTERFACE: u8 = 0x24;
+const INTERFACE: u8 = 4;
+const ENDPOINT: u8 = 5;
+/// The audio interface class and its subclasses (A.5).
+const AUDIO: u8 = 1;
+const AUDIO_CONTROL: u8 = 1;
+const AUDIO_STREAMING: u8 = 2;
+/// Audio control descriptor subtypes (A.9).
+const INPUT_TERMINAL: u8 = 2;
+const OUTPUT_TERMINAL: u8 = 3;
+const FEATURE_UNIT: u8 = 6;
+/// Audio streaming descriptor subtypes (A.10).
+const AS_GENERAL: u8 = 1;
+const FORMAT_TYPE: u8 = 2;
+/// The isochronous transfer type, in `bmAttributes`.
+const ISOCHRONOUS: u8 = 1;
+
+/// The most entities of the audio control interface kept.
+const MAX_ENTITIES: usize = 16;
+
+/// One direction of a headset.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stream {
+    /// Its audio streaming interface.
+    pub interface: u8,
+    /// The alternate setting that streams.
+    pub alternate: u8,
+    /// Its isochronous endpoint's address: IN for the microphone.
+    pub endpoint: u8,
+    /// The endpoint's largest packet.
+    pub max_packet: u16,
+    /// The endpoint's `bInterval`.
+    pub interval: u8,
+    /// Channels in each frame.
+    pub channels: u8,
+    /// Bytes each sample takes (`bSubslotSize`).
+    pub subslot: u8,
+    /// Bits each sample carries.
+    pub bits: u8,
+    /// The clock source the stream runs on.
+    pub clock: u8,
+    /// The feature unit on its path, with its mute and volume.
+    pub feature_unit: Option<u8>,
+}
+
+impl Stream {
+    /// The frames (a sample of each channel) one interval carries at
+    /// `rate` Hz, on a high-speed bus: an interval is `2^(bInterval - 1)`
+    /// microframes, 8000 a second.
+    #[must_use]
+    pub const fn frames_per_interval(&self, rate: u32) -> u32 {
+        let interval = if self.interval == 0 { 1 } else { self.interval };
+        rate * (1 << (interval - 1)) / 8000
+    }
+
+    /// The bytes of one frame.
+    #[must_use]
+    pub const fn frame_bytes(&self) -> usize {
+        self.channels as usize * self.subslot as usize
+    }
+}
+
+/// A headset's audio: its control interface and the streams it has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Headset {
+    /// The audio control interface, which class requests go to.
+    pub control: u8,
+    /// Device to host.
+    pub microphone: Option<Stream>,
+    /// Host to device.
+    pub earpiece: Option<Stream>,
+}
+
+/// An entity of the audio control interface.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct Entity {
+    id: u8,
+    subtype: u8,
+    /// A terminal's clock source.
+    clock: u8,
+    /// An output terminal's or a unit's source.
+    source: u8,
+}
+
+impl Headset {
+    /// Read a configuration descriptor, every interface and alternate
+    /// setting of it: the headset's audio, or `None` if it has no audio
+    /// control interface or no stream.
+    #[must_use]
+    pub fn parse(bytes: &[u8]) -> Option<Headset> {
+        let mut entities = [Entity::default(); MAX_ENTITIES];
+        let mut count = 0;
+        let mut control = None;
+        let mut microphone = None;
+        let mut earpiece = None;
+        // The interface being walked: number, alternate, subclass.
+        let mut interface = (0, 0, 0);
+        // Its AS_GENERAL and FORMAT_TYPE: terminal link, channels, subslot,
+        // bits.
+        let mut general = (0, 0);
+        let mut format = (0, 0);
+        let mut at = 0;
+        while let Some(&length) = bytes.get(at) {
+            let length = usize::from(length);
+            let Some(d) = bytes.get(at..at + length).filter(|_| length >= 2) else {
+                break;
+            };
+            match (d[1], interface.2) {
+                (INTERFACE, _) if length >= 9 => {
+                    interface = (d[2], d[3], if d[5] == AUDIO { d[6] } else { 0 });
+                    general = (0, 0);
+                    format = (0, 0);
+                    if interface.2 == AUDIO_CONTROL && control.is_none() {
+                        control = Some(d[2]);
+                    }
+                }
+                (CS_INTERFACE, AUDIO_CONTROL) if length >= 5 => {
+                    let entity = match d[2] {
+                        INPUT_TERMINAL if length >= 8 => Some(Entity {
+                            id: d[3],
+                            subtype: d[2],
+                            clock: d[7],
+                            source: 0,
+                        }),
+                        OUTPUT_TERMINAL if length >= 9 => Some(Entity {
+                            id: d[3],
+                            subtype: d[2],
+                            clock: d[8],
+                            source: d[7],
+                        }),
+                        FEATURE_UNIT => Some(Entity {
+                            id: d[3],
+                            subtype: d[2],
+                            clock: 0,
+                            source: d[4],
+                        }),
+                        _ => None,
+                    };
+                    if let Some(entity) = entity
+                        && let Some(slot) = entities.get_mut(count)
+                    {
+                        *slot = entity;
+                        count += 1;
+                    }
+                }
+                (CS_INTERFACE, AUDIO_STREAMING) => match d[2] {
+                    AS_GENERAL if length >= 11 => general = (d[3], d[10]),
+                    FORMAT_TYPE if length >= 6 => format = (d[4], d[5]),
+                    _ => {}
+                },
+                (ENDPOINT, AUDIO_STREAMING) if length >= 7 && d[3] & 3 == ISOCHRONOUS => {
+                    let entities = entities.get(..count).unwrap_or(&[]);
+                    let stream = Stream {
+                        interface: interface.0,
+                        alternate: interface.1,
+                        endpoint: d[2],
+                        max_packet: u16::from_le_bytes([d[4], d[5]]) & 0x7FF,
+                        interval: d[6],
+                        channels: general.1,
+                        subslot: format.0,
+                        bits: format.1,
+                        clock: clock_of(entities, general.0),
+                        feature_unit: unit_of(entities, general.0, d[2] & 0x80 != 0),
+                    };
+                    let slot = if d[2] & 0x80 != 0 {
+                        &mut microphone
+                    } else {
+                        &mut earpiece
+                    };
+                    if slot.is_none() && stream.bits == 16 {
+                        *slot = Some(stream);
+                    }
+                }
+                _ => {}
+            }
+            at += length;
+        }
+        let control = control?;
+        if microphone.is_none() && earpiece.is_none() {
+            return None;
+        }
+        Some(Headset {
+            control,
+            microphone,
+            earpiece,
+        })
+    }
+}
+
+/// The clock source of the terminal a stream links to.
+fn clock_of(entities: &[Entity], terminal: u8) -> u8 {
+    entities
+        .iter()
+        .find(|e| e.id == terminal && matches!(e.subtype, INPUT_TERMINAL | OUTPUT_TERMINAL))
+        .map_or(0, |e| e.clock)
+}
+
+/// The feature unit on a stream's path: for a microphone, the source of
+/// the output terminal the stream takes its samples from; for an earpiece,
+/// the unit whose source is the input terminal the stream feeds.
+fn unit_of(entities: &[Entity], terminal: u8, inward: bool) -> Option<u8> {
+    let unit = if inward {
+        let source = entities.iter().find(|e| e.id == terminal)?.source;
+        entities.iter().find(|e| e.id == source)?
+    } else {
+        entities.iter().find(|e| e.source == terminal)?
+    };
+    (unit.subtype == FEATURE_UNIT).then_some(unit.id)
+}
+
+/// Set clock source `clock`'s sampling frequency: 4 bytes of data, the
+/// rate in Hz, little-endian.
+#[must_use]
+pub const fn set_sample_rate(control: u8, clock: u8) -> Request {
+    Request {
+        request_type: CLASS_OUT,
+        request: CUR,
+        value: SAMPLING_FREQUENCY << 8,
+        index: ((clock as u16) << 8) | control as u16,
+    }
+}
+
+/// Read clock source `clock`'s sampling frequency: 4 bytes.
+#[must_use]
+pub const fn get_sample_rate(control: u8, clock: u8) -> Request {
+    Request {
+        request_type: CLASS_IN,
+        ..set_sample_rate(control, clock)
+    }
+}
+
+/// Mute or unmute feature unit `unit`'s master channel: 1 byte of data,
+/// 1 to mute.
+#[must_use]
+pub const fn set_mute(control: u8, unit: u8) -> Request {
+    Request {
+        request_type: CLASS_OUT,
+        request: CUR,
+        value: MUTE << 8,
+        index: ((unit as u16) << 8) | control as u16,
+    }
+}
+
+/// Select alternate setting `alternate` of `interface`: the standard
+/// `SET_INTERFACE`, no data.
+#[must_use]
+pub const fn set_interface(interface: u8, alternate: u8) -> Request {
+    Request {
+        request_type: 0x01,
+        request: 11,
+        value: alternate as u16,
+        index: interface as u16,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The configuration descriptor of the LUDOS USB-C earphones
+    /// (`3302:3b77`), read on the board's host port on 2026-12-14.
+    const LUDOS: [u8; 648] = [
+        0x09, 0x02, 0x88, 0x02, 0x04, 0x01, 0x00, 0x80, 0x32, 0x08, 0x0b, 0x00, 0x03, 0x01, 0x00,
+        0x20, 0x00, 0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x20, 0x00, 0x09, 0x24, 0x01, 0x00,
+        0x02, 0x04, 0x77, 0x00, 0x00, 0x08, 0x24, 0x0a, 0x01, 0x07, 0x07, 0x00, 0x00, 0x08, 0x24,
+        0x0a, 0x02, 0x07, 0x07, 0x00, 0x00, 0x11, 0x24, 0x02, 0x03, 0x02, 0x04, 0x08, 0x01, 0x02,
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x24, 0x06, 0x04, 0x03, 0x0f, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x0c, 0x24, 0x03, 0x05,
+        0x01, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x11, 0x24, 0x02, 0x06, 0x01, 0x01, 0x00,
+        0x02, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x24, 0x06, 0x07, 0x06,
+        0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x0c, 0x24,
+        0x03, 0x08, 0x01, 0x03, 0x00, 0x07, 0x02, 0x00, 0x00, 0x00, 0x09, 0x04, 0x01, 0x00, 0x00,
+        0x01, 0x02, 0x20, 0x00, 0x09, 0x04, 0x01, 0x01, 0x01, 0x01, 0x02, 0x20, 0x00, 0x10, 0x24,
+        0x01, 0x05, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00, 0x06,
+        0x24, 0x02, 0x01, 0x02, 0x10, 0x07, 0x05, 0x83, 0x0d, 0x18, 0x00, 0x01, 0x08, 0x25, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x04, 0x02, 0x00, 0x00, 0x01, 0x02, 0x20, 0x00, 0x09,
+        0x04, 0x02, 0x01, 0x01, 0x01, 0x02, 0x20, 0x00, 0x10, 0x24, 0x01, 0x06, 0x00, 0x01, 0x01,
+        0x00, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00, 0x06, 0x24, 0x02, 0x01, 0x02, 0x10,
+        0x07, 0x05, 0x03, 0x0d, 0x30, 0x00, 0x01, 0x08, 0x25, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x09, 0x04, 0x02, 0x02, 0x01, 0x01, 0x02, 0x20, 0x00, 0x10, 0x24, 0x01, 0x06, 0x00, 0x01,
+        0x01, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00, 0x06, 0x24, 0x02, 0x01, 0x02,
+        0x10, 0x07, 0x05, 0x03, 0x0d, 0x60, 0x00, 0x01, 0x08, 0x25, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x09, 0x04, 0x02, 0x03, 0x01, 0x01, 0x02, 0x20, 0x00, 0x10, 0x24, 0x01, 0x06, 0x00,
+        0x01, 0x01, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00, 0x06, 0x24, 0x02, 0x01,
+        0x02, 0x10, 0x07, 0x05, 0x03, 0x0d, 0xc0, 0x00, 0x01, 0x08, 0x25, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x09, 0x04, 0x02, 0x04, 0x01, 0x01, 0x02, 0x20, 0x00, 0x10, 0x24, 0x01, 0x06,
+        0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00, 0x06, 0x24, 0x02,
+        0x01, 0x03, 0x18, 0x07, 0x05, 0x03, 0x0d, 0x48, 0x00, 0x01, 0x08, 0x25, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x09, 0x04, 0x02, 0x05, 0x01, 0x01, 0x02, 0x20, 0x00, 0x10, 0x24, 0x01,
+        0x06, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00, 0x06, 0x24,
+        0x02, 0x01, 0x03, 0x18, 0x07, 0x05, 0x03, 0x0d, 0x90, 0x00, 0x01, 0x08, 0x25, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x09, 0x04, 0x02, 0x06, 0x01, 0x01, 0x02, 0x20, 0x00, 0x10, 0x24,
+        0x01, 0x06, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00, 0x06,
+        0x24, 0x02, 0x01, 0x03, 0x18, 0x07, 0x05, 0x03, 0x0d, 0x20, 0x01, 0x01, 0x08, 0x25, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x04, 0x02, 0x07, 0x01, 0x01, 0x02, 0x20, 0x00, 0x10,
+        0x24, 0x01, 0x06, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00,
+        0x06, 0x24, 0x02, 0x01, 0x04, 0x20, 0x07, 0x05, 0x03, 0x0d, 0x60, 0x00, 0x01, 0x08, 0x25,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x04, 0x02, 0x08, 0x01, 0x01, 0x02, 0x20, 0x00,
+        0x10, 0x24, 0x01, 0x06, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00,
+        0x00, 0x06, 0x24, 0x02, 0x01, 0x04, 0x20, 0x07, 0x05, 0x03, 0x0d, 0xc0, 0x00, 0x01, 0x08,
+        0x25, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x04, 0x02, 0x09, 0x01, 0x01, 0x02, 0x20,
+        0x00, 0x10, 0x24, 0x01, 0x06, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00,
+        0x00, 0x00, 0x06, 0x24, 0x02, 0x01, 0x04, 0x20, 0x07, 0x05, 0x03, 0x0d, 0x80, 0x01, 0x01,
+        0x08, 0x25, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x04, 0x03, 0x00, 0x01, 0x03, 0x00,
+        0x00, 0x00, 0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x2f, 0x00, 0x07, 0x05, 0x84, 0x03,
+        0x03, 0x00, 0x06,
+    ];
+
+    #[test]
+    fn the_earphones_have_a_microphone_and_an_earpiece() {
+        let headset = Headset::parse(&LUDOS).expect("audio");
+        assert_eq!(headset.control, 0);
+        assert_eq!(
+            headset.microphone,
+            Some(Stream {
+                interface: 1,
+                alternate: 1,
+                endpoint: 0x83,
+                max_packet: 24,
+                interval: 1,
+                channels: 2,
+                subslot: 2,
+                bits: 16,
+                clock: 1,
+                feature_unit: Some(4),
+            })
+        );
+        assert_eq!(
+            headset.earpiece,
+            Some(Stream {
+                interface: 2,
+                alternate: 1,
+                endpoint: 0x03,
+                max_packet: 48,
+                interval: 1,
+                channels: 2,
+                subslot: 2,
+                bits: 16,
+                clock: 2,
+                feature_unit: Some(7),
+            })
+        );
+    }
+
+    #[test]
+    fn a_microframe_at_48_khz_is_six_frames() {
+        let headset = Headset::parse(&LUDOS).expect("audio");
+        let microphone = headset.microphone.expect("a microphone");
+        assert_eq!(microphone.frames_per_interval(48_000), 6);
+        assert_eq!(microphone.frame_bytes(), 4);
+    }
+
+    #[test]
+    fn a_descriptor_cut_short_keeps_what_came_whole() {
+        // Up to the end of the microphone's endpoint, and a few bytes more,
+        // short of the earpiece's at 240.
+        let cut = Headset::parse(&LUDOS[..200]).expect("audio");
+        assert!(cut.microphone.is_some(), "the microphone came whole");
+        assert_eq!(cut.earpiece, None, "the earpiece did not");
+        assert_eq!(Headset::parse(&LUDOS[..20]), None, "no stream");
+    }
+
+    #[test]
+    fn requests_name_the_entity_and_the_interface() {
+        assert_eq!(
+            set_sample_rate(0, 2),
+            Request {
+                request_type: 0x21,
+                request: 1,
+                value: 0x0100,
+                index: 0x0200,
+            }
+        );
+        assert_eq!(get_sample_rate(0, 1).request_type, 0xA1);
+        assert_eq!(set_mute(0, 7).index, 0x0700);
+        assert_eq!(set_interface(2, 1).value, 1);
+        assert_eq!(set_interface(2, 1).index, 2);
+    }
+}
