@@ -118,6 +118,34 @@ fn get_descriptor_configuration_short_then_whole() {
 }
 
 #[test]
+fn a_configuration_past_256_bytes_comes_whole() {
+    // An audio function with a few more interfaces passes 256 bytes.
+    let mut configuration = [0u8; 300];
+    configuration[..4].copy_from_slice(&[9, 2, 44, 1]);
+    let descriptors = crate::standard::Descriptors {
+        device: &crate::acm::DEVICE,
+        qualifier: &crate::acm::QUALIFIER,
+        full_speed: &configuration,
+        high_speed: &configuration,
+        full_speed_endpoints: &[],
+        high_speed_endpoints: &[],
+        strings: &[],
+    };
+    let mut standard = crate::standard::Standard::new();
+    let setup = Setup {
+        request_type: 0x80,
+        request: 6,
+        value: 0x0200,
+        index: 0,
+        length: 512,
+    };
+    let Reply::In(bytes) = standard.answer(&setup, &descriptors) else {
+        panic!("no configuration");
+    };
+    assert_eq!(bytes, configuration);
+}
+
+#[test]
 fn full_speed_gives_the_full_speed_configuration() {
     let mut port = SerialPort::new("x");
     port.reset();

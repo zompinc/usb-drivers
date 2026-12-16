@@ -22,9 +22,10 @@ use crate::setup::{
 };
 use crate::{Effect, EndpointInfo, Reply, Setup, Speed};
 
-/// The largest descriptor answered from the scratch buffer: a string of
-/// 126 UTF-16 units, or a configuration copied as the other speed's.
-pub const BUFFER_BYTES: usize = 256;
+/// The largest descriptor answered from the scratch buffer, a
+/// configuration included: 512 bytes, what the DWC3's endpoint 0 takes. A
+/// headset with a few more interfaces than audio passes 256.
+pub const BUFFER_BYTES: usize = 512;
 
 /// The language ID string, string 0: US English alone.
 const LANGUAGES: [u8; 4] = [4, STRING, 0x09, 0x04];
