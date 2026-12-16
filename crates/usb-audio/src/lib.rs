@@ -32,14 +32,15 @@ use dwc3_device::usb_function::{
 
 use super::{
     hand_back::{self, Answer},
+    mtp::{self, Request},
     serial::{PRODUCT, VENDOR},
 };
 
 /// `bcdDevice`: not the console's 0x0100, under the same test IDs, so a
 /// host that cached the console's descriptors by ID and release reads
 /// these afresh; 2.01 since the hand-back interface, 2.02 since the
-/// device class moved to the interfaces.
-const RELEASE: u16 = 0x0202;
+/// device class moved to the interfaces, 2.03 since the MTP interface.
+const RELEASE: u16 = 0x0203;
 /// String 1.
 pub const MANUFACTURER_STRING: &str = "Zomp";
 /// String 2.
@@ -53,6 +54,10 @@ pub const SPEAKER_INTERFACE: u8 = 1;
 pub const MICROPHONE_INTERFACE: u8 = 2;
 /// The hand-back interface ([`hand_back`]).
 pub const HAND_BACK_INTERFACE: u8 = 3;
+/// The MTP interface, through which a host browses the recordings.
+pub const MTP_INTERFACE: u8 = 4;
+/// The MTP interface's name: string 4, after the serial number.
+const MTP_STRING: u8 = 4;
 /// The downlink's samples (isochronous OUT, asynchronous).
 pub const SPEAKER_OUT: u8 = 0x01;
 /// The downlink's feedback: the device's rate (isochronous IN).
@@ -184,7 +189,8 @@ const QUALIFIER: [u8; 10] = [
 /// The class-specific audio control descriptors' bytes, header included.
 const CONTROL_BYTES: u16 = 9 + 2 * 8 + 2 * 17 + 2 * 12;
 /// The whole configuration's.
-const CONFIGURATION_BYTES: usize = 9 + 8 + 9 + CONTROL_BYTES as usize + 62 + 55 + 9;
+const CONFIGURATION_BYTES: usize =
+    9 + 8 + 9 + CONTROL_BYTES as usize + 62 + 55 + 9 + mtp::DESCRIPTOR_BYTES;
 
 const fn clock(id: u8) -> [u8; 8] {
     [
@@ -403,7 +409,7 @@ const fn put_streams(
     put(bytes, at, ISO_ENDPOINT)
 }
 
-const fn configuration(interval: u8, feedback: u16) -> [u8; CONFIGURATION_BYTES] {
+const fn configuration(interval: u8, feedback: u16, high_speed: bool) -> [u8; CONFIGURATION_BYTES] {
     let mut bytes = [0; CONFIGURATION_BYTES];
     #[allow(clippy::cast_possible_truncation, reason = "235 bytes")]
     let total = CONFIGURATION_BYTES as u16;
@@ -415,7 +421,7 @@ const fn configuration(interval: u8, feedback: u16) -> [u8; CONFIGURATION_BYTES]
             CONFIGURATION,
             low(total),
             high(total),
-            4, // bNumInterfaces
+            5, // bNumInterfaces
             1, // bConfigurationValue
             0, // iConfiguration
             ATTRIBUTES_BUS_POWERED,
@@ -459,7 +465,12 @@ const fn configuration(interval: u8, feedback: u16) -> [u8; CONFIGURATION_BYTES]
     );
     at = put_units(&mut bytes, at);
     at = put_streams(&mut bytes, at, interval, feedback);
-    let end = put(&mut bytes, at, hand_back::interface(HAND_BACK_INTERFACE));
+    at = put(&mut bytes, at, hand_back::interface(HAND_BACK_INTERFACE));
+    let end = put(
+        &mut bytes,
+        at,
+        mtp::descriptors(MTP_INTERFACE, MTP_STRING, high_speed),
+    );
     assert!(
         end == CONFIGURATION_BYTES,
         "the parts fill the configuration"
@@ -468,9 +479,9 @@ const fn configuration(interval: u8, feedback: u16) -> [u8; CONFIGURATION_BYTES]
 }
 
 const HIGH_SPEED_CONFIGURATION: [u8; CONFIGURATION_BYTES] =
-    configuration(HIGH_SPEED_INTERVAL, HIGH_SPEED_FEEDBACK);
+    configuration(HIGH_SPEED_INTERVAL, HIGH_SPEED_FEEDBACK, true);
 const FULL_SPEED_CONFIGURATION: [u8; CONFIGURATION_BYTES] =
-    configuration(FULL_SPEED_INTERVAL, FULL_SPEED_FEEDBACK);
+    configuration(FULL_SPEED_INTERVAL, FULL_SPEED_FEEDBACK, false);
 
 const fn stream(address: u8, max_packet: u16, interval: u8) -> EndpointInfo {
     EndpointInfo {
@@ -491,8 +502,11 @@ const fn all(interval: u8, feedback: u16) -> [EndpointInfo; 3] {
     ]
 }
 
-/// The Microsoft OS 2.0 descriptor set, for the hand-back interface.
-static MS_OS_SET: [u8; hand_back::SET_BYTES] = hand_back::descriptor_set(HAND_BACK_INTERFACE);
+/// The Microsoft OS 2.0 descriptor set, for the hand-back interface and
+/// the MTP interface, and the BOS descriptor that names it.
+static MS_OS_SET: [u8; hand_back::SET_WITH_MTP_BYTES] =
+    hand_back::descriptor_set_with_mtp(HAND_BACK_INTERFACE, MTP_INTERFACE);
+static BOS: [u8; 40] = hand_back::bos(hand_back::SET_WITH_MTP_BYTES);
 
 const HIGH_SPEED_ENDPOINTS: [EndpointInfo; 3] = all(HIGH_SPEED_INTERVAL, HIGH_SPEED_FEEDBACK);
 const FULL_SPEED_ENDPOINTS: [EndpointInfo; 3] = all(FULL_SPEED_INTERVAL, FULL_SPEED_FEEDBACK);
@@ -515,6 +529,8 @@ enum Expect {
     Nothing,
     /// `SET_CUR` of a clock's sampling frequency.
     Frequency,
+    /// MTP's Cancel: the transaction ID.
+    Cancel,
 }
 
 /// The headset function: chapter 9, the streams' alternate settings, and
@@ -525,13 +541,17 @@ pub struct Headset {
     serial: &'static str,
     speed: Speed,
     /// Each interface's alternate setting, by interface number.
-    alternates: [u8; 4],
-    /// The endpoints the alternate settings enable, in [`all`]'s order.
-    enabled: [EndpointInfo; 3],
+    alternates: [u8; 5],
+    /// The MTP interface's endpoints, then those the alternate settings
+    /// enable, in [`all`]'s order.
+    enabled: [EndpointInfo; 6],
     count: usize,
     expect: Expect,
     buffer: [u8; 14],
     hand_back: bool,
+    /// What the host last asked of MTP through a class request or a new
+    /// configuration, not yet taken.
+    mtp: Request,
 }
 
 impl Headset {
@@ -542,12 +562,13 @@ impl Headset {
             standard: Standard::new(),
             serial,
             speed: Speed::High,
-            alternates: [0; 4],
-            enabled: HIGH_SPEED_ENDPOINTS,
+            alternates: [0; 5],
+            enabled: [mtp::endpoints(true)[0]; 6],
             count: 0,
             expect: Expect::Nothing,
             buffer: [0; 14],
             hand_back: false,
+            mtp: Request::None,
         }
     }
 
@@ -576,6 +597,13 @@ impl Headset {
         self.hand_back
     }
 
+    /// What the host asked of MTP since the last call: [`Request::Reset`]
+    /// after a reset or a new configuration, [`Request::Cancel`], or
+    /// nothing.
+    pub fn take_mtp_request(&mut self) -> Request {
+        core::mem::replace(&mut self.mtp, Request::None)
+    }
+
     /// The speed the bus came up at, which decides the feedback's format.
     #[must_use]
     pub const fn speed(&self) -> Speed {
@@ -584,31 +612,11 @@ impl Headset {
 
     /// Bring the endpoint list in line with the alternate settings.
     fn rebuild(&mut self) {
-        let all = if self.speed == Speed::High {
-            HIGH_SPEED_ENDPOINTS
-        } else {
-            FULL_SPEED_ENDPOINTS
-        };
-        let [speaker, feedback, microphone] = all;
-        let (speaker_open, microphone_open) = (self.speaker_open(), self.microphone_open());
-        self.count = 0;
-        let mut add = |info| {
-            if let Some(place) = self.enabled.get_mut(self.count) {
-                *place = info;
-                self.count += 1;
-            }
-        };
-        if speaker_open {
-            add(speaker);
-            add(feedback);
-        }
-        if microphone_open {
-            add(microphone);
-        }
+        (self.enabled, self.count) = enabled(self.speed, self.alternates);
     }
 
     fn close_all(&mut self) {
-        self.alternates = [0; 4];
+        self.alternates = [0; 5];
         self.rebuild();
     }
 
@@ -618,7 +626,7 @@ impl Headset {
         let number = setup.index;
         let streaming =
             number == u16::from(SPEAKER_INTERFACE) || number == u16::from(MICROPHONE_INTERFACE);
-        if !self.is_configured() || number > u16::from(HAND_BACK_INTERFACE) {
+        if !self.is_configured() || number > u16::from(MTP_INTERFACE) {
             return Reply::Stall;
         }
         let index = usize::from(number);
@@ -689,6 +697,7 @@ impl Function for Headset {
     fn reset(&mut self) {
         self.standard.reset();
         self.expect = Expect::Nothing;
+        self.mtp = Request::Reset;
         self.close_all();
     }
 
@@ -700,24 +709,38 @@ impl Function for Headset {
 
     fn setup(&mut self, setup: &Setup) -> Reply<'_> {
         self.expect = Expect::Nothing;
-        if let Some(answer) = hand_back::answer(setup, HAND_BACK_INTERFACE, &MS_OS_SET) {
+        if let Some(answer) = hand_back::answer_with(setup, HAND_BACK_INTERFACE, &BOS, &MS_OS_SET) {
             if answer == Answer::HandBack {
                 self.hand_back = true;
             }
             return answer.reply(setup);
+        }
+        if let Some((reply, request)) = mtp::class(setup, MTP_INTERFACE) {
+            if request == Request::Cancel {
+                self.expect = Expect::Cancel;
+            } else if request == Request::Reset {
+                self.mtp = Request::Reset;
+            }
+            return reply;
         }
         let interface_request = setup.recipient() == RECIPIENT_INTERFACE
             && matches!(setup.request, SET_INTERFACE | GET_INTERFACE);
         match setup.kind() {
             TYPE_STANDARD if interface_request => self.interface_request(*setup),
             TYPE_STANDARD => {
-                let strings = [MANUFACTURER_STRING, PRODUCT_STRING, self.serial];
+                let strings = [
+                    MANUFACTURER_STRING,
+                    PRODUCT_STRING,
+                    self.serial,
+                    mtp::INTERFACE_STRING,
+                ];
                 let reply = self.standard.answer(setup, &descriptors(&strings));
                 if matches!(reply, Reply::Ack(Effect::Configure(_))) {
                     // A configuration, or none, starts with both streams
-                    // closed.
-                    self.alternates = [0; 4];
-                    self.count = 0;
+                    // closed and no MTP session.
+                    self.alternates = [0; 5];
+                    (self.enabled, self.count) = enabled(self.speed, self.alternates);
+                    self.mtp = Request::Reset;
                 }
                 reply
             }
@@ -732,6 +755,10 @@ impl Function for Headset {
             (Expect::Frequency, Ok(bytes)) if u32::from_le_bytes(bytes) == SAMPLE_RATE => {
                 Status::Ack
             }
+            (Expect::Cancel, _) if data.len() == 6 => {
+                self.mtp = Request::Cancel;
+                Status::Ack
+            }
             _ => Status::Stall,
         }
     }
@@ -739,6 +766,34 @@ impl Function for Headset {
     fn endpoints(&self) -> &[EndpointInfo] {
         &self.enabled[..self.count]
     }
+}
+
+/// The endpoints enabled at `speed` with the interfaces' `alternates`:
+/// MTP's always, then each stream's while it is open; and how many.
+fn enabled(speed: Speed, alternates: [u8; 5]) -> ([EndpointInfo; 6], usize) {
+    let high_speed = speed == Speed::High;
+    let [speaker, feedback, microphone] = if high_speed {
+        HIGH_SPEED_ENDPOINTS
+    } else {
+        FULL_SPEED_ENDPOINTS
+    };
+    let mut list = [speaker; 6];
+    let mut count = 0;
+    let mut add = |info| {
+        list[count] = info;
+        count += 1;
+    };
+    for info in mtp::endpoints(high_speed) {
+        add(info);
+    }
+    if alternates[SPEAKER_INTERFACE as usize] == 1 {
+        add(speaker);
+        add(feedback);
+    }
+    if alternates[MICROPHONE_INTERFACE as usize] == 1 {
+        add(microphone);
+    }
+    (list, count)
 }
 
 /// The feedback endpoint's packet for a rate of `samples_per_packet`, a
@@ -808,9 +863,9 @@ mod tests {
             );
             let parts = walk(&config);
             let interfaces = parts.iter().filter(|part| part.1 == INTERFACE).count();
-            assert_eq!(interfaces, 6, "control, two of each stream, hand-back");
+            assert_eq!(interfaces, 7, "control, two of each stream, hand-back, MTP");
             let endpoints = parts.iter().filter(|part| part.1 == ENDPOINT).count();
-            assert_eq!(endpoints, 3, "downlink, feedback, uplink");
+            assert_eq!(endpoints, 6, "downlink, feedback, uplink, MTP's three");
         }
     }
 
@@ -829,10 +884,17 @@ mod tests {
         assert_eq!(config[next_interface + 2], SPEAKER_INTERFACE, "interface 1");
     }
 
+    /// The streams' endpoints: those after MTP's, which are always there.
+    fn streams(headset: &Headset) -> Vec<u8> {
+        let all: Vec<u8> = headset.endpoints().iter().map(|e| e.address).collect();
+        assert_eq!(all[..3], [mtp::BULK_OUT, mtp::BULK_IN, mtp::EVENTS_IN]);
+        all[3..].to_vec()
+    }
+
     #[test]
     fn alternate_settings_open_and_close_the_streams() {
         let mut headset = configured();
-        assert!(headset.endpoints().is_empty(), "both closed");
+        assert!(streams(&headset).is_empty(), "both closed");
         let reply = headset.setup(&setup(0x01, SET_INTERFACE, 1, 1, 0));
         assert_eq!(
             reply,
@@ -842,18 +904,20 @@ mod tests {
             }),
             "the downlink opened"
         );
-        let addresses: Vec<u8> = headset.endpoints().iter().map(|e| e.address).collect();
-        assert_eq!(addresses, [SPEAKER_OUT, FEEDBACK_IN], "with its feedback");
+        assert_eq!(
+            streams(&headset),
+            [SPEAKER_OUT, FEEDBACK_IN],
+            "with its feedback"
+        );
         let _ = headset.setup(&setup(0x01, SET_INTERFACE, 1, 2, 0));
-        assert_eq!(headset.endpoints().len(), 3, "and the uplink");
+        assert_eq!(streams(&headset).len(), 3, "and the uplink");
         assert_eq!(
             headset.setup(&setup(0x81, GET_INTERFACE, 0, 2, 1)),
             Reply::In(&[1]),
             "GET_INTERFACE"
         );
         let _ = headset.setup(&setup(0x01, SET_INTERFACE, 0, 1, 0));
-        let addresses: Vec<u8> = headset.endpoints().iter().map(|e| e.address).collect();
-        assert_eq!(addresses, [MICROPHONE_IN], "the uplink alone");
+        assert_eq!(streams(&headset), [MICROPHONE_IN], "the uplink alone");
         assert_eq!(
             headset.setup(&setup(0x01, SET_INTERFACE, 1, 0, 0)),
             Reply::Stall,
@@ -871,8 +935,36 @@ mod tests {
         let mut headset = configured();
         let _ = headset.setup(&setup(0x01, SET_INTERFACE, 1, 2, 0));
         let _ = headset.setup(&setup(0x00, 9, 1, 0, 0));
-        assert!(headset.endpoints().is_empty(), "closed");
+        assert!(streams(&headset).is_empty(), "closed");
         assert!(!headset.microphone_open(), "closed");
+    }
+
+    #[test]
+    fn mtp_requests_reach_the_program() {
+        let mut headset = configured();
+        assert_eq!(headset.take_mtp_request(), Request::Reset, "configured");
+        assert_eq!(headset.take_mtp_request(), Request::None);
+        let class_out = TYPE_CLASS | RECIPIENT_INTERFACE;
+        let index = u16::from(MTP_INTERFACE);
+        assert_eq!(
+            headset.setup(&setup(class_out, 0x64, 0, index, 6)),
+            Reply::Out(6)
+        );
+        assert_eq!(headset.out_data(&[1, 0x40, 7, 0, 0, 0]), Status::Ack);
+        assert_eq!(headset.take_mtp_request(), Request::Cancel);
+        let _ = headset.setup(&setup(class_out, 0x66, 0, index, 0));
+        assert_eq!(headset.take_mtp_request(), Request::Reset);
+    }
+
+    #[test]
+    fn windows_is_told_of_mtp() {
+        let mut headset = configured();
+        let set = headset.setup(&setup(0xC0, hand_back::VENDOR_CODE, 0, 7, 512));
+        let Reply::In(bytes) = set else {
+            panic!("no set: {set:?}");
+        };
+        assert_eq!(bytes.len(), hand_back::SET_WITH_MTP_BYTES);
+        assert!(bytes.windows(3).any(|w| w == b"MTP"));
     }
 
     #[test]
