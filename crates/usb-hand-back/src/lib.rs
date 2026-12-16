@@ -44,14 +44,19 @@ const NAME_BYTES: usize = (PROPERTY_NAME.len() + 1) * 2;
 const DATA_BYTES: usize = (GUID.len() + 2) * 2;
 const REGISTRY_BYTES: usize = 10 + NAME_BYTES + DATA_BYTES;
 
-/// The BOS descriptor: a USB 2.0 extension (no link power management) and
-/// Microsoft's platform capability.
+/// The BOS descriptor for a device whose descriptor set is [`SET_BYTES`].
+pub const BOS_DESCRIPTOR: [u8; 40] = bos(SET_BYTES);
+
+/// The BOS descriptor for a descriptor set of `set_bytes`: a USB 2.0
+/// extension (no link power management) and Microsoft's platform
+/// capability.
+#[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the set is below 256 bytes"
 )]
-pub const BOS_DESCRIPTOR: [u8; 40] = {
-    let set = (SET_BYTES as u16).to_le_bytes();
+pub const fn bos(set_bytes: usize) -> [u8; 40] {
+    let set = (set_bytes as u16).to_le_bytes();
     [
         5,
         BOS,
@@ -98,7 +103,7 @@ pub const BOS_DESCRIPTOR: [u8; 40] = {
         VENDOR_CODE,
         0, // bAltEnumCode
     ]
-};
+}
 
 /// The interface's descriptor: vendor specific, no endpoints.
 #[must_use]
@@ -199,6 +204,50 @@ pub const fn descriptor_set(first_interface: u8) -> [u8; SET_BYTES] {
     b
 }
 
+/// The bytes of [`descriptor_set_with_mtp`]'s set: [`SET_BYTES`] and a
+/// function subset with its compatible ID.
+pub const SET_WITH_MTP_BYTES: usize = SET_BYTES + 8 + 20;
+
+/// [`descriptor_set`] with a second function, the MTP interface `mtp`
+/// (after the hand-back interface), whose compatible ID `MTP` makes
+/// Windows bind its MTP driver to it.
+///
+/// # Panics
+///
+/// Never at run time, as [`descriptor_set`].
+#[must_use]
+#[expect(clippy::cast_possible_truncation, reason = "lengths below 256 bytes")]
+pub const fn descriptor_set_with_mtp(first_interface: u8, mtp: u8) -> [u8; SET_WITH_MTP_BYTES] {
+    let base = descriptor_set(first_interface);
+    let mut b = [0; SET_WITH_MTP_BYTES];
+    let mut i = 0;
+    while i < SET_BYTES {
+        b[i] = base[i];
+        i += 1;
+    }
+    // The set's and the configuration subset's lengths grow by the new
+    // function subset.
+    let total = (SET_WITH_MTP_BYTES as u16).to_le_bytes();
+    b[8] = total[0];
+    b[9] = total[1];
+    let configuration = ((SET_WITH_MTP_BYTES - 10) as u16).to_le_bytes();
+    b[16] = configuration[0];
+    b[17] = configuration[1];
+    let at = SET_BYTES;
+    let function = [8, 0, 2, 0, mtp, 0, 28, 0];
+    i = 0;
+    while i < 8 {
+        b[at + i] = function[i];
+        i += 1;
+    }
+    b[at + 8] = 20;
+    b[at + 10] = 3;
+    b[at + 12] = b'M';
+    b[at + 13] = b'T';
+    b[at + 14] = b'P';
+    b
+}
+
 /// What a request to the hand-back interface comes to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Answer {
@@ -212,12 +261,24 @@ pub enum Answer {
 /// interface is `interface` and descriptor set `set`: `None` for any other.
 #[must_use]
 pub fn answer(setup: &Setup, interface: u8, set: &'static [u8]) -> Option<Answer> {
+    answer_with(setup, interface, &BOS_DESCRIPTOR, set)
+}
+
+/// [`answer`] for a device with its own BOS descriptor, as one with
+/// [`descriptor_set_with_mtp`]'s set has ([`bos`]).
+#[must_use]
+pub fn answer_with(
+    setup: &Setup,
+    interface: u8,
+    bos_descriptor: &'static [u8],
+    set: &'static [u8],
+) -> Option<Answer> {
     let bos = setup.request_type == DIRECTION_IN | RECIPIENT_DEVICE
         && setup.request == GET_DESCRIPTOR
         && setup.descriptor_type() == BOS
         && setup.descriptor_index() == 0;
     if bos {
-        return Some(Answer::Bytes(&BOS_DESCRIPTOR));
+        return Some(Answer::Bytes(bos_descriptor));
     }
     let set_request = setup.request_type == DIRECTION_IN | TYPE_VENDOR | RECIPIENT_DEVICE
         && setup.request == VENDOR_CODE
@@ -298,6 +359,25 @@ mod tests {
         let data: Vec<u8> = s[data_at..].iter().step_by(2).copied().collect();
         assert_eq!(&data[..GUID.len()], GUID.as_bytes());
         assert_eq!(&data[GUID.len()..], &[0, 0], "two terminators");
+    }
+
+    #[test]
+    fn the_mtp_set_adds_a_function() {
+        let s = descriptor_set_with_mtp(3, 4);
+        let base = descriptor_set(3);
+        assert_eq!(&s[18..SET_BYTES], &base[18..], "the hand-back function");
+        assert_eq!(usize::from(u16::from_le_bytes([s[8], s[9]])), s.len());
+        assert_eq!(
+            usize::from(u16::from_le_bytes([s[16], s[17]])),
+            s.len() - 10
+        );
+        let f = &s[SET_BYTES..];
+        assert_eq!(&f[..8], &[8, 0, 2, 0, 4, 0, 28, 0]);
+        assert_eq!(&f[8..12], &[20, 0, 3, 0]);
+        assert_eq!(&f[12..20], b"MTP\0\0\0\0\0");
+        assert_eq!(&f[20..], &[0; 8], "no sub-compatible ID");
+        let bos = bos(s.len());
+        assert_eq!(usize::from(u16::from_le_bytes([bos[36], bos[37]])), s.len());
     }
 
     #[test]
