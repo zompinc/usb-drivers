@@ -1,0 +1,292 @@
+#![expect(clippy::cast_possible_truncation, reason = "test sizes, all small")]
+
+extern crate std;
+
+use std::{collections::VecDeque, vec::Vec};
+
+use dwc3_device::usb_function::setup::{DIRECTION_IN, RECIPIENT_DEVICE};
+
+use super::*;
+use crate::mtp::{Failure, Object, op, response};
+
+/// One file, handle 1, of `len` bytes, readable while `ready`.
+struct Card {
+    len: usize,
+    ready: bool,
+}
+
+impl Default for Card {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            ready: true,
+        }
+    }
+}
+
+fn byte(i: usize) -> u8 {
+    (i * 7 % 251) as u8
+}
+
+impl Store for Card {
+    fn ready(&mut self) -> bool {
+        self.ready
+    }
+
+    fn can_transfer(&mut self) -> bool {
+        true
+    }
+
+    fn space(&mut self) -> (u64, u64) {
+        (1 << 30, 1 << 29)
+    }
+
+    fn next(&mut self, after: u32) -> Result<Option<Object>, Failure> {
+        Ok((after == 0 && self.len > 0).then(|| self.object(1).unwrap()))
+    }
+
+    fn object(&mut self, handle: u32) -> Result<Object, Failure> {
+        if handle != 1 || self.len == 0 {
+            return Err(Failure::Gone);
+        }
+        Ok(Object {
+            handle: 1,
+            name: *b"CALL0001.WAV",
+            name_len: 12,
+            size: self.len as u32,
+            modified: (0x21, 0),
+        })
+    }
+
+    fn read(&mut self, _: u32, offset: u32, out: &mut [u8]) -> Result<usize, Failure> {
+        assert!(self.ready, "read only when ready");
+        let from = (offset as usize).min(self.len);
+        let n = out.len().min(self.len - from);
+        for (i, b) in out[..n].iter_mut().enumerate() {
+            *b = byte(from + i);
+        }
+        Ok(n)
+    }
+
+    fn delete(&mut self, _: u32) -> Result<(), Failure> {
+        Err(Failure::Busy)
+    }
+}
+
+const IDENTITY: Identity = Identity {
+    manufacturer: "Zomp",
+    model: "Call Recorder",
+    version: "1.0",
+    serial: "1",
+};
+
+/// The endpoints: packets the host sent, and transfers that went out, each
+/// leaving when the next poll finds it queued.
+#[derive(Default)]
+struct Host {
+    out: VecDeque<Vec<u8>>,
+    /// The transfer queued, and whether it may end with an empty packet.
+    queued: Option<(Vec<u8>, bool)>,
+    sent: Vec<(Vec<u8>, bool)>,
+    empty_packet: bool,
+}
+
+impl Bulk for Host {
+    fn read(&mut self, address: u8, bytes: &mut [u8]) -> usize {
+        assert_eq!(address, BULK_OUT);
+        let Some(packet) = self.out.pop_front() else {
+            return 0;
+        };
+        bytes[..packet.len()].copy_from_slice(&packet);
+        packet.len()
+    }
+
+    fn write(&mut self, address: u8, bytes: &[u8]) -> usize {
+        assert_eq!(address, BULK_IN);
+        assert!(self.queued.is_none(), "one transfer at a time");
+        assert!(bytes.len() <= PIECE, "the controller's buffer");
+        self.queued = Some((bytes.to_vec(), self.empty_packet));
+        bytes.len()
+    }
+
+    fn pending(&self, _: u8) -> usize {
+        self.queued.as_ref().map_or(0, |q| q.0.len())
+    }
+
+    fn end_with_empty_packet(&mut self, address: u8, on: bool) {
+        assert_eq!(address, BULK_IN);
+        self.empty_packet = on;
+    }
+}
+
+impl Host {
+    /// The controller sends what is queued.
+    fn send(&mut self) {
+        if let Some(t) = self.queued.take() {
+            self.sent.push(t);
+        }
+    }
+}
+
+fn command(code: u16, transaction: u32, params: &[u32]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&((12 + 4 * params.len()) as u32).to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&code.to_le_bytes());
+    b.extend_from_slice(&transaction.to_le_bytes());
+    for p in params {
+        b.extend_from_slice(&p.to_le_bytes());
+    }
+    b
+}
+
+fn run_with(link: &mut Link, host: &mut Host, card: &mut Card) {
+    for _ in 0..20 {
+        link.poll(host, &IDENTITY, card);
+        host.send();
+    }
+}
+
+fn run(link: &mut Link, host: &mut Host) {
+    run_with(link, host, &mut Card::default());
+}
+
+fn kind_and_code(t: &[u8]) -> (u16, u16) {
+    (
+        u16::from_le_bytes([t[4], t[5]]),
+        u16::from_le_bytes([t[6], t[7]]),
+    )
+}
+
+#[test]
+fn data_then_response_each_its_own_transfer() {
+    let (mut link, mut host) = (Link::new(), Host::default());
+    host.out.push_back(command(op::GET_DEVICE_INFO, 0, &[]));
+    run(&mut link, &mut host);
+    assert_eq!(host.sent.len(), 2);
+    assert_eq!(kind_and_code(&host.sent[0].0), (2, op::GET_DEVICE_INFO));
+    assert_eq!(kind_and_code(&host.sent[1].0), (3, response::OK));
+}
+
+/// Opens a session, then asks for the file: the transfers after the
+/// session's response.
+fn get_file(card: &mut Card) -> Vec<(Vec<u8>, bool)> {
+    let (mut link, mut host) = (Link::new(), Host::default());
+    host.out.push_back(command(op::OPEN_SESSION, 0, &[1]));
+    host.out.push_back(command(op::GET_OBJECT, 1, &[1]));
+    run_with(&mut link, &mut host, card);
+    host.sent.split_off(1)
+}
+
+#[test]
+fn a_file_goes_as_one_container_in_pieces() {
+    let mut card = Card {
+        len: 10_000,
+        ready: true,
+    };
+    let sent = get_file(&mut card);
+    let lengths: Vec<_> = sent.iter().map(|t| t.0.len()).collect();
+    assert_eq!(lengths, [4096, 4096, 1820, 12]);
+    // Only the container's last piece may end it with an empty packet.
+    let empty: Vec<_> = sent.iter().map(|t| t.1).collect();
+    assert_eq!(empty, [false, false, true, true]);
+    let data: Vec<u8> = sent[..3].iter().flat_map(|t| t.0.clone()).collect();
+    assert_eq!(u32::from_le_bytes(data[..4].try_into().unwrap()), 10_012);
+    assert!(data[12..].iter().enumerate().all(|(i, &b)| b == byte(i)));
+    assert_eq!(kind_and_code(&sent[3].0), (3, response::OK));
+}
+
+#[test]
+fn a_container_of_whole_packets_ends_with_an_empty_one() {
+    let mut card = Card {
+        len: 8192 - 12,
+        ready: true,
+    };
+    let sent = get_file(&mut card);
+    let pieces: Vec<_> = sent.iter().map(|t| (t.0.len(), t.1)).collect();
+    assert_eq!(pieces, [(4096, false), (4096, true), (12, true)]);
+}
+
+#[test]
+fn commands_wait_for_the_storage() {
+    let (mut link, mut host) = (Link::new(), Host::default());
+    let mut card = Card {
+        len: 100,
+        ready: false,
+    };
+    host.out.push_back(command(op::OPEN_SESSION, 0, &[1]));
+    run_with(&mut link, &mut host, &mut card);
+    assert_eq!(host.sent, []);
+    assert!(link.busy());
+    card.ready = true;
+    run_with(&mut link, &mut host, &mut card);
+    assert_eq!(kind_and_code(&host.sent[0].0), (3, response::OK));
+    assert!(!link.busy());
+}
+
+#[test]
+fn a_command_in_two_packets_is_put_together() {
+    let (mut link, mut host) = (Link::new(), Host::default());
+    let c = command(op::OPEN_SESSION, 0, &[1]);
+    host.out.push_back(c[..6].to_vec());
+    host.out.push_back(c[6..].to_vec());
+    run(&mut link, &mut host);
+    assert_eq!(host.sent.len(), 1);
+    assert_eq!(kind_and_code(&host.sent[0].0), (3, response::OK));
+    assert!(link.in_session());
+}
+
+#[test]
+fn a_reset_closes_the_session() {
+    let (mut link, mut host) = (Link::new(), Host::default());
+    host.out.push_back(command(op::OPEN_SESSION, 0, &[1]));
+    run(&mut link, &mut host);
+    link.reset(Request::Cancel);
+    assert!(link.in_session());
+    link.reset(Request::Reset);
+    assert!(!link.in_session());
+}
+
+fn setup(request_type: u8, request: u8, index: u16, length: u16) -> Setup {
+    Setup {
+        request_type,
+        request,
+        value: 0,
+        index,
+        length,
+    }
+}
+
+#[test]
+fn class_requests() {
+    let to_interface = TYPE_CLASS | RECIPIENT_INTERFACE;
+    let (reply, request) = class(&setup(DIRECTION_IN | to_interface, 0x67, 4, 4), 4).unwrap();
+    assert_eq!(request, Request::None);
+    assert!(matches!(reply, Reply::In(&[4, 0, 0x01, 0x20])));
+    let (reply, request) = class(&setup(to_interface, 0x64, 4, 6), 4).unwrap();
+    assert_eq!(
+        (request, matches!(reply, Reply::Out(6))),
+        (Request::Cancel, true)
+    );
+    let (_, request) = class(&setup(to_interface, 0x66, 4, 0), 4).unwrap();
+    assert_eq!(request, Request::Reset);
+    assert!(
+        class(&setup(to_interface, 0x66, 3, 0), 4).is_none(),
+        "another interface"
+    );
+    assert!(class(&setup(TYPE_CLASS | RECIPIENT_DEVICE, 0x66, 4, 0), 4).is_none());
+}
+
+#[test]
+fn descriptors_match_the_endpoints() {
+    for high in [true, false] {
+        let d = descriptors(4, 4, high);
+        assert_eq!(&d[..9], &[9, INTERFACE, 4, 0, 3, 0xFF, 0xFF, 0, 4]);
+        for (i, e) in endpoints(high).iter().enumerate() {
+            let at = 9 + 7 * i;
+            assert_eq!(d[at + 2], e.address);
+            assert_eq!(u16::from_le_bytes([d[at + 4], d[at + 5]]), e.max_packet);
+            assert_eq!(d[at + 6], e.interval);
+        }
+    }
+}
