@@ -3,9 +3,9 @@
 //!
 //! # One TRB an interval
 //!
-//! Each isochronous endpoint has a ring of its own and a page of buffers,
-//! [`ISO_SLOTS`] packets of [`ISO_BYTES`]; the TRB at ring index `i` moves
-//! buffer `i % ISO_SLOTS`. Every Isoch TRB is one interval's packet, with
+//! Each isochronous endpoint has a ring of its own and [`ISO_PAGES`] pages
+//! of buffers, [`ISO_SLOTS`] packets of [`ISO_BYTES`]: one for every ring
+//! index, so the TRB at ring index `i` moves buffer `i`. Every Isoch TRB is one interval's packet, with
 //! Start Isoch ASAP set, so neither side names a frame: the controller
 //! runs a TD the next interval it can, and each following one the interval
 //! after (xHCI 1.2, 4.11.2.5). Each has IOC, so its transfer event comes
@@ -30,10 +30,22 @@
 //! [`Host::iso_write`](crate::host::Host::iso_write) queues one packet, up
 //! to [`ISO_OUT_QUEUED`] of them.
 //!
-//! The windows of buffers in use -- queued and held -- are at most
+//! # Riding out a busy processor
+//!
+//! The controller moves every packet itself; the processor only has to
+//! keep the queues topped up. Both queues are 12 ms deep, so a program can
+//! spend up to about 10 ms elsewhere, such as reading an SD card, and lose
+//! no interval either way: the IN requests already queued go on capturing,
+//! and the packets wait in [`ISO_HELD`]. A program chooses how much of the
+//! OUT queue it fills, trading delay for the time it may be away.
+//!
+//! The buffers in use -- queued and held -- are at most
 //! `ISO_IN_QUEUED + ISO_HELD` or `ISO_OUT_QUEUED` consecutive ring indices,
-//! fewer than the ring's [`LINK_INDEX`] minus [`ISO_SLOTS`], so no two of
-//! them share a buffer even where the ring wraps.
+//! fewer than the ring's [`LINK_INDEX`], and each ring index has a buffer
+//! of its own, so no two of them share a buffer even where the ring wraps.
+//! A headset's two endpoints away that long give at most
+//! `ISO_IN_QUEUED + ISO_OUT_QUEUED` transfer events, which fit the event
+//! ring.
 
 use super::{
     CODE_RING_OVERRUN, CODE_RING_UNDERRUN, CODE_SHORT_PACKET, CODE_STOPPED, CODE_STOPPED_SHORT,
@@ -46,14 +58,18 @@ use crate::{Clock, Dma, Registers};
 
 /// The most isochronous endpoints open at once: a headset's two.
 pub const MAX_ISOS: usize = 4;
-/// Packets in an endpoint's buffer page.
-pub(super) const ISO_SLOTS: usize = PAGE / ISO_BYTES;
-/// IN requests kept queued: 2 ms at one a microframe.
-pub(super) const ISO_IN_QUEUED: usize = 16;
-/// IN packets kept for the reader: 4 ms at one a microframe.
-pub(super) const ISO_HELD: usize = 32;
-/// OUT packets queued at most: 6 ms at one a microframe.
-pub(super) const ISO_OUT_QUEUED: usize = 48;
+/// Pages of an endpoint's buffers.
+pub(super) const ISO_PAGES: usize = 4;
+/// Packets in a buffer page.
+const PAGE_SLOTS: usize = PAGE / ISO_BYTES;
+/// Packets in an endpoint's buffers.
+pub(super) const ISO_SLOTS: usize = ISO_PAGES * PAGE_SLOTS;
+/// IN requests kept queued: 12 ms at one a microframe.
+pub(super) const ISO_IN_QUEUED: usize = 96;
+/// IN packets kept for the reader: 16 ms at one a microframe.
+pub(super) const ISO_HELD: usize = 128;
+/// OUT packets queued at most: 12 ms at one a microframe.
+pub(super) const ISO_OUT_QUEUED: usize = 96;
 
 /// Isoch TRB (Table 6-35).
 const TRB_ISOCH: u32 = 5;
@@ -66,12 +82,12 @@ const EP_ISOCH_IN: u32 = 5;
 const CODE_MISSED_SERVICE: u8 = 23;
 
 const _: () = assert!(
-    ISO_IN_QUEUED + ISO_HELD < LINK_INDEX - ISO_SLOTS && ISO_OUT_QUEUED < LINK_INDEX - ISO_SLOTS,
+    ISO_SLOTS >= LINK_INDEX && ISO_IN_QUEUED + ISO_HELD < LINK_INDEX && ISO_OUT_QUEUED < LINK_INDEX,
     "no two packets in use share a buffer"
 );
 const _: () = assert!(
-    ISO_OUT_QUEUED <= ISO_SLOTS && ISO_IN_QUEUED + ISO_HELD <= ISO_SLOTS,
-    "the packets in use fit the buffer page"
+    ISO_IN_QUEUED + ISO_OUT_QUEUED < LINK_INDEX,
+    "a headset's transfer events fit the event ring"
 );
 
 /// An open isochronous endpoint.
@@ -81,8 +97,8 @@ pub(super) struct Iso {
     inward: bool,
     pub(super) dci: u8,
     ring: Ring,
-    /// Its buffers' page.
-    buffers: usize,
+    /// Its buffers' pages.
+    buffers: [usize; ISO_PAGES],
     /// The endpoint's largest packet.
     length: usize,
     /// The ring index of the oldest TRB the controller holds.
@@ -99,12 +115,13 @@ pub(super) struct Iso {
 
 impl Iso {
     /// The pages it holds, for a slot's release.
-    pub(super) const fn pages(&self) -> [usize; 2] {
-        [self.ring.page, self.buffers]
+    pub(super) fn pages(&self) -> impl Iterator<Item = usize> {
+        core::iter::once(self.ring.page).chain(self.buffers)
     }
 
     fn buffer(&self, index: usize) -> usize {
-        self.buffers + index % ISO_SLOTS * ISO_BYTES
+        let page = self.buffers.get(index / PAGE_SLOTS % ISO_PAGES).copied();
+        page.unwrap_or_default() + index % PAGE_SLOTS * ISO_BYTES
     }
 
     fn miss(&mut self) {
@@ -158,13 +175,24 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let mut slot = self.slot(target.slot)?;
         let dci = endpoint.number * 2 + u8::from(inward);
         let ring = self.take_ring()?;
-        let buffers = match self.take_page() {
-            Ok(page) => page,
-            Err(error) => {
-                self.give_page(ring.page);
-                return Err(error);
+        let mut buffers = [0; ISO_PAGES];
+        let mut taken = Ok(());
+        for buffer in &mut buffers {
+            match self.take_page() {
+                Ok(page) => *buffer = page,
+                Err(error) => {
+                    taken = Err(error);
+                    break;
+                }
             }
-        };
+        }
+        if let Err(error) = taken {
+            self.give_page(ring.page);
+            for page in buffers.into_iter().take_while(|&page| page != 0) {
+                self.give_page(page);
+            }
+            return Err(error);
+        }
         let entries = slot.entries.max(dci);
         self.begin_input(super::ADD_SLOT | (1 << dci), 0, Some((&slot, entries)));
         let kind = if inward { EP_ISOCH_IN } else { EP_ISOCH_OUT };
@@ -192,7 +220,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             });
         if let Err(error) = configured {
             self.give_page(ring.page);
-            self.give_page(buffers);
+            for page in buffers {
+                self.give_page(page);
+            }
             return Err(error);
         }
         slot.entries = entries;

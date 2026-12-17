@@ -208,13 +208,13 @@ fn both_streams_ride_out_10_ms_without_the_processor() {
 fn a_reader_that_falls_behind_loses_the_oldest_packets_not_the_stream() {
     let (model, mut hc, target, device) = board();
     let microphone = hc.open_iso(&target, &MICROPHONE, true).expect("IN");
-    for _ in 0..10 {
+    for _ in 0..30 {
         millisecond(&model, &mut hc);
     }
     let heard = read_all(&mut hc, microphone);
     let sent = model.borrow().iso[&(device, 0x83)].sent;
-    assert_eq!(heard.len(), 32, "4 ms kept");
-    let first = sent - 32;
+    assert_eq!(heard.len(), 128, "16 ms kept");
+    let first = sent - 128;
     assert!(
         heard
             .iter()
