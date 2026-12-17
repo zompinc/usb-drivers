@@ -172,16 +172,49 @@ fn an_earpiece_that_runs_dry_waits_for_its_next_packet() {
 }
 
 #[test]
+fn both_streams_ride_out_10_ms_without_the_processor() {
+    // As when the program spends that long reading the SD card.
+    let (model, mut hc, target, device) = board();
+    let microphone = hc.open_iso(&target, &MICROPHONE, true).expect("IN");
+    let earpiece = hc.open_iso(&target, &EARPIECE, false).expect("OUT");
+    let mut sent = 0;
+    while sent < 96 && hc.iso_write(earpiece, &packet(sent, 24)) {
+        sent += 1;
+    }
+    assert_eq!(sent, 96, "12 ms of earpiece packets queued");
+    Time(model.clone()).sleep_nanos(10 * MILLISECOND);
+    hc.service(|_| {}).expect("the controller runs");
+    let heard = read_all(&mut hc, microphone);
+    assert!(
+        (79..=81).contains(&heard.len()),
+        "every microphone packet of the 10 ms: {}",
+        heard.len()
+    );
+    assert!(
+        heard.iter().enumerate().all(|(n, p)| *p == packet(n, 24)),
+        "in order, whole"
+    );
+    assert!(
+        (79..=81).contains(&received(&model, device).len()),
+        "an earpiece packet each microframe"
+    );
+    assert_eq!(hc.iso_missed(microphone), 0, "nothing missed in");
+    assert_eq!(hc.iso_missed(earpiece), 0, "nothing missed out");
+    assert_eq!(dry(&model, device, 0x83) + dry(&model, device, 0x03), 0);
+    no_violations(&model);
+}
+
+#[test]
 fn a_reader_that_falls_behind_loses_the_oldest_packets_not_the_stream() {
     let (model, mut hc, target, device) = board();
     let microphone = hc.open_iso(&target, &MICROPHONE, true).expect("IN");
-    for _ in 0..10 {
+    for _ in 0..30 {
         millisecond(&model, &mut hc);
     }
     let heard = read_all(&mut hc, microphone);
     let sent = model.borrow().iso[&(device, 0x83)].sent;
-    assert_eq!(heard.len(), 32, "4 ms kept");
-    let first = sent - 32;
+    assert_eq!(heard.len(), 128, "16 ms kept");
+    let first = sent - 128;
     assert!(
         heard
             .iter()
