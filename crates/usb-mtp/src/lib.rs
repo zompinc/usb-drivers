@@ -186,8 +186,8 @@ pub trait Store {
     /// until it can.
     fn ready(&mut self) -> bool;
     /// Whether objects' bytes may be sent now. While not, getting an
-    /// object answers busy, and one under way is cut short: on a board
-    /// that records calls, the card's reads would hold up the call's audio.
+    /// object answers busy, and one under way is cut short, for a store
+    /// whose reads must wait for something more urgent.
     fn can_transfer(&mut self) -> bool;
     /// Its size and free space, in bytes.
     fn space(&mut self) -> (u64, u64);
