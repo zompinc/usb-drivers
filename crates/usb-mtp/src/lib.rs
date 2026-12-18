@@ -21,6 +21,7 @@ mod tests;
 const COMMAND: u16 = 1;
 const DATA: u16 = 2;
 const RESPONSE: u16 = 3;
+const EVENT: u16 = 4;
 
 /// The container header: length, type, code, transaction ID.
 pub const HEADER: usize = 12;
@@ -28,6 +29,8 @@ pub const HEADER: usize = 12;
 const MAX_PARAMS: usize = 5;
 /// The largest response container.
 pub const RESPONSE_BYTES: usize = HEADER + 4 * MAX_PARAMS;
+/// An event container: the header and one parameter.
+pub const EVENT_BYTES: usize = HEADER + 4;
 /// The largest dataset this builds in memory: the device, storage and
 /// object info.
 pub const DATA_BYTES: usize = 1024;
@@ -57,6 +60,17 @@ pub mod op {
     /// Some of an object's bytes: from an offset, up to a length.
     pub const GET_PARTIAL_OBJECT: u16 = 0x101B;
 }
+
+/// Events, each about one object, its handle the parameter.
+pub mod event {
+    /// A new object, such as a recording just started.
+    pub const OBJECT_ADDED: u16 = 0x4002;
+    /// An object's info changed, such as a recording's size once saved.
+    pub const OBJECT_INFO_CHANGED: u16 = 0x4007;
+}
+
+/// The events the responder sends, as the device info lists them.
+const EVENTS: [u16; 2] = [event::OBJECT_ADDED, event::OBJECT_INFO_CHANGED];
 
 /// Response codes.
 pub mod response {
@@ -322,6 +336,20 @@ impl Responder {
     #[must_use]
     pub const fn in_session(&self) -> bool {
         self.session.is_some()
+    }
+
+    /// The event container for `code` about object `handle`. It carries
+    /// the last command's transaction ID, as Android's own responder's
+    /// events do: hosts take it, though the event belongs to none.
+    #[must_use]
+    pub fn event(&self, code: u16, handle: u32) -> [u8; EVENT_BYTES] {
+        let mut e = [0; EVENT_BYTES];
+        put_u32(&mut e, 0, len32(EVENT_BYTES));
+        put_u16(&mut e, 4, EVENT);
+        put_u16(&mut e, 6, code);
+        put_u32(&mut e, 8, self.transaction);
+        put_u32(&mut e, 12, handle);
+        e
     }
 
     /// Forgets the session, as a USB reset or a class reset does.
@@ -675,7 +703,10 @@ fn device_info(data: &mut [u8; DATA_BYTES], identity: &Identity) -> usize {
     for code in OPERATIONS {
         w.u16(code);
     }
-    w.u32(0); // events
+    w.u32(len32(EVENTS.len()));
+    for code in EVENTS {
+        w.u16(code);
+    }
     w.u32(0); // device properties
     w.u32(0); // capture formats
     w.u32(len32(FORMATS.len()));
