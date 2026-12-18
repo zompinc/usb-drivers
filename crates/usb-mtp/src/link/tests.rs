@@ -89,6 +89,9 @@ struct Host {
     queued: Option<(Vec<u8>, bool)>,
     sent: Vec<(Vec<u8>, bool)>,
     empty_packet: bool,
+    /// The event queued on the interrupt endpoint, and those that went.
+    event: Option<Vec<u8>>,
+    events: Vec<Vec<u8>>,
 }
 
 impl Bulk for Host {
@@ -102,6 +105,14 @@ impl Bulk for Host {
     }
 
     fn write(&mut self, address: u8, bytes: &[u8]) -> usize {
+        if address == EVENTS_IN {
+            assert!(bytes.len() <= usize::from(EVENT_PACKET), "one packet");
+            if self.event.is_some() {
+                return 0;
+            }
+            self.event = Some(bytes.to_vec());
+            return bytes.len();
+        }
         assert_eq!(address, BULK_IN);
         assert!(self.queued.is_none(), "one transfer at a time");
         assert!(bytes.len() <= PIECE, "the controller's buffer");
@@ -124,6 +135,9 @@ impl Host {
     fn send(&mut self) {
         if let Some(t) = self.queued.take() {
             self.sent.push(t);
+        }
+        if let Some(e) = self.event.take() {
+            self.events.push(e);
         }
     }
 }
@@ -289,4 +303,61 @@ fn descriptors_match_the_endpoints() {
             assert_eq!(d[at + 6], e.interval);
         }
     }
+}
+
+/// An event's code and object handle.
+fn event_of(e: &[u8]) -> (u16, u16, u32) {
+    (
+        u16::from_le_bytes([e[4], e[5]]),
+        u16::from_le_bytes([e[6], e[7]]),
+        u32::from_le_bytes(e[12..16].try_into().unwrap()),
+    )
+}
+
+#[test]
+fn events_go_on_the_interrupt_endpoint_one_at_a_time() {
+    let (mut link, mut host) = (Link::new(), Host::default());
+    host.out.push_back(command(op::OPEN_SESSION, 0, &[1]));
+    run(&mut link, &mut host);
+    link.notify(mtp::event::OBJECT_ADDED, 5);
+    link.notify(mtp::event::OBJECT_INFO_CHANGED, 5);
+    // The endpoint takes one; the next waits for it to go.
+    link.poll(&mut host, &IDENTITY, &mut Card::default());
+    link.poll(&mut host, &IDENTITY, &mut Card::default());
+    assert_eq!(host.events.len(), 0);
+    run(&mut link, &mut host);
+    let events: Vec<_> = host.events.iter().map(|e| event_of(e)).collect();
+    assert_eq!(
+        events,
+        [
+            (4, mtp::event::OBJECT_ADDED, 5),
+            (4, mtp::event::OBJECT_INFO_CHANGED, 5)
+        ]
+    );
+}
+
+#[test]
+fn events_need_a_session() {
+    let (mut link, mut host) = (Link::new(), Host::default());
+    link.notify(mtp::event::OBJECT_ADDED, 5);
+    run(&mut link, &mut host);
+    host.out.push_back(command(op::OPEN_SESSION, 0, &[1]));
+    run(&mut link, &mut host);
+    link.notify(mtp::event::OBJECT_ADDED, 6);
+    link.reset(Request::Reset);
+    run(&mut link, &mut host);
+    assert_eq!(host.events.len(), 0);
+}
+
+#[test]
+fn too_many_events_drop_the_oldest() {
+    let (mut link, mut host) = (Link::new(), Host::default());
+    host.out.push_back(command(op::OPEN_SESSION, 0, &[1]));
+    run(&mut link, &mut host);
+    for handle in 1..=6 {
+        link.notify(mtp::event::OBJECT_ADDED, handle);
+    }
+    run(&mut link, &mut host);
+    let handles: Vec<_> = host.events.iter().map(|e| event_of(e).2).collect();
+    assert_eq!(handles, [3, 4, 5, 6]);
 }

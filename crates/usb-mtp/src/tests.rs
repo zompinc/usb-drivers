@@ -189,7 +189,11 @@ fn device_info_lists_the_operations_and_identity() {
     let listed: Vec<u16> = (0..ops).map(|i| u16_at(&d, at + 4 + 2 * i)).collect();
     assert_eq!(listed, OPERATIONS);
     at += 4 + 2 * ops;
-    for _ in 0..3 {
+    let events = u32_at(&d, at) as usize;
+    let listed: Vec<u16> = (0..events).map(|i| u16_at(&d, at + 4 + 2 * i)).collect();
+    assert_eq!(listed, EVENTS);
+    at += 4 + 2 * events;
+    for _ in 0..2 {
         assert_eq!(u32_at(&d, at), 0);
         at += 4;
     }
@@ -455,4 +459,16 @@ fn files_wait_for_the_call_to_end() {
     }
     let resp = r.response().to_vec();
     assert_eq!(u16_at(&resp, 6), response::INCOMPLETE_TRANSFER);
+}
+
+#[test]
+fn an_event_names_its_object() {
+    let mut r = opened();
+    ask(&mut r, op::GET_STORAGE_IDS, 7, &[]);
+    let e = r.event(event::OBJECT_ADDED, 3);
+    assert_eq!(u32_at(&e, 0), 16);
+    assert_eq!(u16_at(&e, 4), EVENT);
+    assert_eq!(u16_at(&e, 6), event::OBJECT_ADDED);
+    assert_eq!(u32_at(&e, 8), 7);
+    assert_eq!(u32_at(&e, 12), 3);
 }

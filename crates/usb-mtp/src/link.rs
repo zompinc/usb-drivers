@@ -202,6 +202,8 @@ where
 /// The most a write to the bulk IN endpoint takes: the controller's
 /// buffer.
 pub const PIECE: usize = 4096;
+/// Events that wait to go: a recording makes two, a while apart.
+const EVENT_QUEUE: usize = 4;
 
 /// Where an answer has got to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,6 +236,8 @@ pub struct Link {
     piece_len: usize,
     piece_sent: usize,
     sending: Sending,
+    /// Events for the host, oldest first: a code and an object's handle.
+    events: [Option<(u16, u32)>; EVENT_QUEUE],
 }
 
 impl Default for Link {
@@ -254,6 +258,7 @@ impl Link {
             piece_len: 0,
             piece_sent: 0,
             sending: Sending::Idle,
+            events: [None; EVENT_QUEUE],
         }
     }
 
@@ -278,12 +283,52 @@ impl Link {
         self.sending = Sending::Idle;
         if request == Request::Reset {
             self.responder.reset();
+            self.events = [None; EVENT_QUEUE];
         }
     }
 
-    /// Moves things along: takes a command when one has arrived, runs it
-    /// when the storage is ready, and sends its answer a piece at a time.
+    /// Tells the host about object `handle` (an event from
+    /// [`mtp::event`]), so it need not list the objects again to see a
+    /// new recording or its final size. Only a session's host is told: one
+    /// that opens a session later lists them then. When too many wait, the
+    /// oldest is dropped.
+    pub fn notify(&mut self, code: u16, handle: u32) {
+        if !self.in_session() {
+            return;
+        }
+        if self.events[EVENT_QUEUE - 1].is_some() {
+            self.pop_event();
+        }
+        if let Some(slot) = self.events.iter_mut().find(|e| e.is_none()) {
+            *slot = Some((code, handle));
+        }
+    }
+
+    fn pop_event(&mut self) {
+        self.events.rotate_left(1);
+        self.events[EVENT_QUEUE - 1] = None;
+    }
+
+    /// Sends the oldest event when the interrupt endpoint is free.
+    fn send_event<B: Bulk>(&mut self, bulk: &mut B) {
+        let Some((code, handle)) = self.events[0] else {
+            return;
+        };
+        if !self.in_session() {
+            self.events = [None; EVENT_QUEUE];
+            return;
+        }
+        let event = self.responder.event(code, handle);
+        if bulk.write(EVENTS_IN, &event) == event.len() {
+            self.pop_event();
+        }
+    }
+
+    /// Moves things along: sends an event, takes a command when one has
+    /// arrived, runs it when the storage is ready, and sends its answer a
+    /// piece at a time.
     pub fn poll<B: Bulk, S: Store>(&mut self, bulk: &mut B, identity: &Identity, store: &mut S) {
+        self.send_event(bulk);
         match self.sending {
             Sending::Idle => self.receive(bulk),
             Sending::Command(length) if store.ready() => {
