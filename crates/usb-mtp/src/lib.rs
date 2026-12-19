@@ -10,9 +10,11 @@
 //! response. The transport (USB bulk endpoints, in [`crate::usb::mtp`]) is
 //! not this module's business.
 //!
-//! What the board offers is one storage of files, read-only apart from
-//! deleting, through [`Store`]. Nothing tells files apart by kind or puts
-//! them in folders: all are in the root.
+//! What the board offers is one storage of files through [`Store`]: the
+//! host lists, reads and deletes them, and copies new ones in (Send Object
+//! Info, then Send Object, whose data comes from the host:
+//! [`Responder::receive`]). Nothing tells files apart by kind or puts them
+//! in folders: all are in the root.
 
 #[cfg(test)]
 mod tests;
@@ -57,6 +59,11 @@ pub mod op {
     pub const GET_OBJECT: u16 = 0x1009;
     /// Deletes an object.
     pub const DELETE_OBJECT: u16 = 0x100B;
+    /// A new object's name and size, the object info dataset coming from
+    /// the host; the response gives its handle.
+    pub const SEND_OBJECT_INFO: u16 = 0x100C;
+    /// The new object's bytes, from the host.
+    pub const SEND_OBJECT: u16 = 0x100D;
     /// Some of an object's bytes: from an offset, up to a length.
     pub const GET_PARTIAL_OBJECT: u16 = 0x101B;
 }
@@ -84,6 +91,12 @@ pub mod response {
     pub const OPERATION_NOT_SUPPORTED: u16 = 0x2005;
     /// The data phase was cut short: what was sent is not all there is.
     pub const INCOMPLETE_TRANSFER: u16 = 0x2007;
+    /// No room on the storage for the new object.
+    pub const STORE_FULL: u16 = 0x200C;
+    /// Not allowed, such as a name the storage cannot keep or has already.
+    pub const ACCESS_DENIED: u16 = 0x200F;
+    /// Send Object with no object info sent before it.
+    pub const NO_VALID_OBJECT_INFO: u16 = 0x2015;
     /// A parameter this responder does not take, such as a format filter.
     pub const PARAMETER_NOT_SUPPORTED: u16 = 0x2006;
     /// No such storage.
@@ -101,7 +114,7 @@ pub mod response {
 }
 
 /// The operations [`Responder`] answers, as the device info lists them.
-const OPERATIONS: [u16; 11] = [
+const OPERATIONS: [u16; 13] = [
     op::GET_DEVICE_INFO,
     op::OPEN_SESSION,
     op::CLOSE_SESSION,
@@ -112,11 +125,14 @@ const OPERATIONS: [u16; 11] = [
     op::GET_OBJECT_INFO,
     op::GET_OBJECT,
     op::DELETE_OBJECT,
+    op::SEND_OBJECT_INFO,
+    op::SEND_OBJECT,
     op::GET_PARTIAL_OBJECT,
 ];
 
-/// Object formats: one PTP has no name for, and a WAV file.
+/// Object formats: one PTP has no name for, a folder, and a WAV file.
 const UNDEFINED: u16 = 0x3000;
+const ASSOCIATION: u16 = 0x3001;
 const WAV: u16 = 0x3008;
 /// The formats the device info says it plays, which hosts read as the
 /// formats it holds.
@@ -132,8 +148,8 @@ const MICROSOFT: u32 = 6;
 const REMOVABLE_RAM: u16 = 0x0004;
 /// A file system with folders.
 const HIERARCHICAL: u16 = 0x0002;
-/// Read-only, but objects may be deleted.
-const READ_ONLY_WITH_DELETE: u16 = 0x0002;
+/// Objects may be read, written and deleted.
+const READ_WRITE: u16 = 0x0000;
 
 /// Who the device says it is.
 #[derive(Clone, Copy, Debug)]
@@ -192,6 +208,11 @@ pub enum Failure {
     Busy,
     /// The storage failed.
     Io,
+    /// No room for a new object.
+    Full,
+    /// Not allowed, such as a new object's name the storage cannot keep,
+    /// or has already.
+    Refused,
 }
 
 /// The storage the responder offers.
@@ -231,6 +252,65 @@ pub trait Store {
     ///
     /// [`Failure::Gone`], [`Failure::Busy`], or the storage's failure.
     fn delete(&mut self, handle: u32) -> Result<(), Failure>;
+    /// Makes an empty object named `name` (as the host gave it), whose
+    /// `size` bytes come next through [`Store::write`]: its handle. A
+    /// store that takes no new objects keeps this default.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::Refused`] (the default), [`Failure::Full`],
+    /// [`Failure::Busy`], or the storage's failure.
+    fn create(&mut self, name: &str, size: u32) -> Result<u32, Failure> {
+        let _ = (name, size);
+        Err(Failure::Refused)
+    }
+    /// Adds `bytes` to the end of object `handle`, the one made last.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::Gone`] when it is no longer being made, or the storage's
+    /// failure.
+    fn write(&mut self, handle: u32, bytes: &[u8]) -> Result<(), Failure> {
+        let _ = (handle, bytes);
+        Err(Failure::Gone)
+    }
+    /// Ends object `handle` with what was written: all of it, or less when
+    /// the host stopped early.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::Gone`], or the storage's failure.
+    fn finish(&mut self, handle: u32) -> Result<(), Failure> {
+        let _ = handle;
+        Err(Failure::Gone)
+    }
+}
+
+/// What follows a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Only the response.
+    Response,
+    /// A data container to the host ([`Responder::fill`]), then the
+    /// response.
+    ToHost,
+    /// A data container from the host ([`Responder::receive`]), then the
+    /// response.
+    FromHost,
+}
+
+/// What a data container from the host is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Incoming {
+    /// Send Object Info's dataset, into [`Responder::data`].
+    ObjectInfo,
+    /// Send Object's bytes, for this object; `failed` once the store has
+    /// refused some, the rest only taken in.
+    Object {
+        handle: u32,
+        size: u32,
+        failed: bool,
+    },
 }
 
 /// A command from the host.
@@ -298,8 +378,17 @@ pub struct Responder {
     short: bool,
     transaction: u32,
     code: u16,
-    param: Option<u32>,
+    /// The response's parameters, and how many there are.
+    params: [u32; 3],
+    params_len: usize,
     response: [u8; RESPONSE_BYTES],
+    /// The data container the host is sending, if one is due.
+    incoming: Option<Incoming>,
+    /// The object the last Send Object Info made, and its size: Send
+    /// Object's bytes go to it.
+    new_object: Option<(u32, u32)>,
+    /// The object being written, until it is finished.
+    writing: Option<u32>,
 }
 
 impl Default for Responder {
@@ -327,8 +416,12 @@ impl Responder {
             short: false,
             transaction: 0,
             code: response::OK,
-            param: None,
+            params: [0; 3],
+            params_len: 0,
             response: [0; RESPONSE_BYTES],
+            incoming: None,
+            new_object: None,
+            writing: None,
         }
     }
 
@@ -357,26 +450,51 @@ impl Responder {
         self.session = None;
         self.total = 0;
         self.sent = 0;
+        self.incoming = None;
     }
 
-    /// Runs the command in `bytes`: whether a data container comes before
-    /// the response, or `None` when it is not a command container, which
-    /// the host should not send.
+    /// Ends the object being written, or announced and not yet sent, if
+    /// the host stopped (a cancel or a reset), with what came: the store
+    /// keeps it.
+    pub fn abandon<S: Store>(&mut self, store: &mut S) {
+        self.incoming = None;
+        let announced = self.new_object.take().map(|(handle, _)| handle);
+        if let Some(handle) = self.writing.take().or(announced) {
+            store.finish(handle).ok();
+        }
+    }
+
+    /// Runs the command in `bytes`: what comes before the response, or
+    /// `None` when it is not a command container, which the host should
+    /// not send.
     pub fn command<S: Store>(
         &mut self,
         bytes: &[u8],
         identity: &Identity,
         store: &mut S,
-    ) -> Option<bool> {
+    ) -> Option<Phase> {
         let command = Command::parse(bytes)?;
         self.transaction = command.transaction;
         self.body = Body::Dataset;
         self.head_len = 0;
         self.sent = 0;
+        self.total = 0;
         self.short = false;
+        self.params_len = 0;
+        if let Some((incoming, code)) = self.expect_data(&command) {
+            // The host sends the data whatever the answer: it is taken in,
+            // and the response says what came of it.
+            self.incoming = Some(incoming);
+            self.code = code;
+            return Some(Phase::FromHost);
+        }
+        self.incoming = None;
         let (code, param, data) = self.run(&command, identity, store);
         self.code = code;
-        self.param = param;
+        if let Some(p) = param {
+            self.params[0] = p;
+            self.params_len = 1;
+        }
         self.total = data.unwrap_or(0);
         if let Some(length) = data {
             let header = match self.body {
@@ -388,7 +506,184 @@ impl Responder {
             put_u16(header, 6, command.code);
             put_u32(header, 8, command.transaction);
         }
-        Some(data.is_some())
+        Some(if data.is_some() {
+            Phase::ToHost
+        } else {
+            Phase::Response
+        })
+    }
+
+    /// For the operations whose data comes from the host, what it is for
+    /// and the response so far.
+    fn expect_data(&mut self, command: &Command) -> Option<(Incoming, u16)> {
+        let [storage, parent, ..] = command.params;
+        let open = self.session.is_some();
+        match command.code {
+            op::SEND_OBJECT_INFO => {
+                self.new_object = None;
+                let code = if !open {
+                    response::SESSION_NOT_OPEN
+                } else if storage != 0 && storage != STORAGE_ID {
+                    response::INVALID_STORAGE_ID
+                } else if parent != 0 && parent != ALL {
+                    response::INVALID_PARENT_OBJECT
+                } else {
+                    response::OK
+                };
+                Some((Incoming::ObjectInfo, code))
+            }
+            op::SEND_OBJECT => {
+                let new = if open { self.new_object.take() } else { None };
+                let Some((handle, size)) = new else {
+                    let code = if open {
+                        response::NO_VALID_OBJECT_INFO
+                    } else {
+                        response::SESSION_NOT_OPEN
+                    };
+                    return Some((
+                        Incoming::Object {
+                            handle: 0,
+                            size: 0,
+                            failed: true,
+                        },
+                        code,
+                    ));
+                };
+                self.writing = Some(handle);
+                Some((
+                    Incoming::Object {
+                        handle,
+                        size,
+                        failed: false,
+                    },
+                    response::OK,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// How many more bytes of the host's data container are due: the
+    /// header's until it is in, then the rest. Read no more than this, or
+    /// the next command is taken for data.
+    #[must_use]
+    pub fn data_wanted(&self) -> u32 {
+        if self.incoming.is_none() {
+            0
+        } else if (self.sent as usize) < HEADER {
+            len32(HEADER) - self.sent
+        } else {
+            self.total - self.sent
+        }
+    }
+
+    /// Takes the next bytes of the host's data container, at most
+    /// [`Responder::data_wanted`]: how many it took. Send Object's go to
+    /// the store as they come, so it must be ready. Once the last is in,
+    /// the response is set.
+    pub fn receive<S: Store>(&mut self, store: &mut S, bytes: &[u8]) -> usize {
+        let mut used = 0;
+        while used < bytes.len() && self.data_wanted() > 0 {
+            let at = self.sent as usize;
+            let k = (self.data_wanted() as usize).min(bytes.len() - used);
+            let chunk = &bytes[used..used + k];
+            if at < HEADER {
+                self.head[at..at + k].copy_from_slice(chunk);
+                if at + k == HEADER {
+                    self.start_incoming();
+                }
+            } else {
+                self.take_incoming(store, at - HEADER, chunk);
+            }
+            used += k;
+            self.sent += len32(k);
+        }
+        if self.incoming.is_some() && self.data_wanted() == 0 {
+            self.end_incoming(store);
+        }
+        used
+    }
+
+    /// The header is in: the container's length, if it is the data
+    /// container the command calls for.
+    fn start_incoming(&mut self) {
+        let length = u32_at(&self.head, 0);
+        let fits = u16_at(&self.head, 4) == DATA && length as usize >= HEADER;
+        self.total = if fits { length } else { len32(HEADER) };
+        if !fits {
+            self.fail_incoming(response::GENERAL_ERROR);
+        }
+    }
+
+    fn fail_incoming(&mut self, code: u16) {
+        if self.code == response::OK {
+            self.code = code;
+        }
+        if let Some(Incoming::Object { failed, .. }) = self.incoming.as_mut() {
+            *failed = true;
+        }
+    }
+
+    /// The data's bytes from `offset` after the header.
+    fn take_incoming<S: Store>(&mut self, store: &mut S, offset: usize, chunk: &[u8]) {
+        match self.incoming {
+            Some(Incoming::ObjectInfo) => {
+                // A longer dataset than this keeps: its tail is keywords.
+                let room = &mut self.data[offset.min(DATA_BYTES)..];
+                let k = room.len().min(chunk.len());
+                room[..k].copy_from_slice(&chunk[..k]);
+            }
+            Some(Incoming::Object {
+                handle,
+                failed: false,
+                ..
+            }) => {
+                if let Err(f) = store.write(handle, chunk) {
+                    self.fail_incoming(failure(f));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// All the data is in: does what it was for.
+    fn end_incoming<S: Store>(&mut self, store: &mut S) {
+        let received = self.total - len32(HEADER);
+        match self.incoming.take() {
+            Some(Incoming::ObjectInfo) if self.code == response::OK => {
+                let length = (received as usize).min(DATA_BYTES);
+                match new_object(&self.data[..length]) {
+                    Err(code) => self.code = code,
+                    Ok((name, name_len, size)) => {
+                        let name = core::str::from_utf8(&name[..name_len]).unwrap_or("");
+                        match store.create(name, size) {
+                            Ok(handle) => {
+                                self.new_object = Some((handle, size));
+                                self.params = [STORAGE_ID, 0, handle];
+                                self.params_len = 3;
+                            }
+                            Err(f) => self.code = failure(f),
+                        }
+                    }
+                }
+            }
+            Some(Incoming::Object {
+                handle,
+                size,
+                failed,
+            }) if handle != 0 => {
+                self.writing = None;
+                let finished = store.finish(handle);
+                if !failed {
+                    self.code = match finished {
+                        Err(f) => failure(f),
+                        Ok(()) if received < size => response::INCOMPLETE_TRANSFER,
+                        Ok(()) => response::OK,
+                    };
+                }
+            }
+            _ => {}
+        }
     }
 
     /// How much of the data container is still to be handed out.
@@ -473,7 +768,7 @@ impl Responder {
         writer.u16(RESPONSE);
         writer.u16(code);
         writer.u32(self.transaction);
-        if let Some(p) = self.param {
+        for &p in &self.params[..self.params_len] {
             writer.u32(p);
         }
         let length = writer.at;
@@ -539,7 +834,7 @@ impl Responder {
                 let mut w = Writer::new(&mut self.data[HEADER..]);
                 w.u16(REMOVABLE_RAM);
                 w.u16(HIERARCHICAL);
-                w.u16(READ_ONLY_WITH_DELETE);
+                w.u16(READ_WRITE);
                 w.u64(size);
                 w.u64(free);
                 w.u32(ALL); // free space in objects: not counted
@@ -636,7 +931,40 @@ const fn failure(failure: Failure) -> u16 {
         Failure::Gone => response::INVALID_OBJECT_HANDLE,
         Failure::Busy => response::DEVICE_BUSY,
         Failure::Io => response::GENERAL_ERROR,
+        Failure::Full => response::STORE_FULL,
+        Failure::Refused => response::ACCESS_DENIED,
     }
+}
+
+/// The longest name a new object may have.
+const NAME_BYTES: usize = 254;
+
+/// A new object's name, its length, and its size, from Send Object Info's
+/// dataset; folders and names that are not ASCII are refused.
+fn new_object(d: &[u8]) -> Result<([u8; NAME_BYTES], usize, u32), u16> {
+    // Storage, format, protection, size, thumbnail (14 bytes), image (12),
+    // parent, association (6), sequence number: the name is at 52.
+    const NAME_AT: usize = 52;
+    if d.len() <= NAME_AT {
+        return Err(response::GENERAL_ERROR);
+    }
+    if u16_at(d, 4) == ASSOCIATION {
+        return Err(response::ACCESS_DENIED);
+    }
+    let size = u32_at(d, 8);
+    let units = usize::from(d[NAME_AT]).saturating_sub(1);
+    let mut name = [0; NAME_BYTES];
+    if units == 0 || units > NAME_BYTES || d.len() < NAME_AT + 1 + 2 * units {
+        return Err(response::ACCESS_DENIED);
+    }
+    for (i, c) in name[..units].iter_mut().enumerate() {
+        let unit = u16_at(d, NAME_AT + 1 + 2 * i);
+        match u8::try_from(unit) {
+            Ok(b) if b.is_ascii() && b != 0 => *c = b,
+            _ => return Err(response::ACCESS_DENIED),
+        }
+    }
+    Ok((name, units, size))
 }
 
 /// FAT's date and time as PTP writes them: `YYYYMMDDThhmmss`.
@@ -786,7 +1114,7 @@ fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
 }
 
 /// A length that fits 32 bits: a dataset's, or a small count.
-#[expect(clippy::cast_possible_truncation, reason = "below DATA_BYTES")]
+#[expect(clippy::cast_possible_truncation, reason = "a dataset or a piece")]
 const fn len32(bytes: usize) -> u32 {
     bytes as u32
 }

@@ -14,7 +14,7 @@ use dwc3_device::usb_function::{
     setup::{ENDPOINT, INTERFACE, RECIPIENT_INTERFACE, TYPE_CLASS},
 };
 
-use crate::mtp::{self, Identity, Responder, Store};
+use crate::mtp::{self, Identity, Phase, Responder, Store};
 
 /// Commands from the host.
 pub const BULK_OUT: u8 = 0x03;
@@ -215,6 +215,9 @@ enum Sending {
     Command(usize),
     /// The data container, a piece at a time, then the response.
     Data,
+    /// The host's data container, taken a piece at a time when the
+    /// storage is ready, then the response.
+    Receiving,
     /// The response.
     Response,
 }
@@ -238,6 +241,9 @@ pub struct Link {
     sending: Sending,
     /// Events for the host, oldest first: a code and an object's handle.
     events: [Option<(u16, u32)>; EVENT_QUEUE],
+    /// The host stopped sending an object: it is to be ended with what
+    /// came, once the storage is ready.
+    abandoned: bool,
 }
 
 impl Default for Link {
@@ -259,6 +265,7 @@ impl Link {
             piece_sent: 0,
             sending: Sending::Idle,
             events: [None; EVENT_QUEUE],
+            abandoned: false,
         }
     }
 
@@ -277,6 +284,7 @@ impl Link {
     /// Drops what is in progress, and the session too on a reset or a new
     /// configuration.
     pub fn reset(&mut self, request: Request) {
+        self.abandoned = true;
         self.received = 0;
         self.piece_len = 0;
         self.piece_sent = 0;
@@ -329,6 +337,10 @@ impl Link {
     /// piece at a time.
     pub fn poll<B: Bulk, S: Store>(&mut self, bulk: &mut B, identity: &Identity, store: &mut S) {
         self.send_event(bulk);
+        if self.abandoned && store.ready() {
+            self.abandoned = false;
+            self.responder.abandon(store);
+        }
         match self.sending {
             Sending::Idle => self.receive(bulk),
             Sending::Command(length) if store.ready() => {
@@ -338,10 +350,12 @@ impl Link {
                         .command(&self.command[..length], identity, store)
                     {
                         None => Sending::Idle,
-                        Some(true) => Sending::Data,
-                        Some(false) => Sending::Response,
+                        Some(Phase::ToHost) => Sending::Data,
+                        Some(Phase::FromHost) => Sending::Receiving,
+                        Some(Phase::Response) => Sending::Response,
                     };
             }
+            Sending::Receiving if store.ready() => self.receive_piece(bulk, store),
             Sending::Data if bulk.pending(BULK_IN) == 0 => self.send_piece(bulk, store),
             Sending::Response if bulk.pending(BULK_IN) == 0 => {
                 bulk.end_with_empty_packet(BULK_IN, true);
@@ -350,7 +364,7 @@ impl Link {
                     self.sending = Sending::Idle;
                 }
             }
-            Sending::Command(_) | Sending::Data | Sending::Response => {}
+            Sending::Command(_) | Sending::Data | Sending::Receiving | Sending::Response => {}
         }
     }
 
@@ -372,6 +386,17 @@ impl Link {
         bulk.end_with_empty_packet(BULK_IN, last);
         self.piece_sent += bulk.write(BULK_IN, &self.piece[self.piece_sent..self.piece_len]);
         if last && self.piece_sent == self.piece_len {
+            self.sending = Sending::Response;
+        }
+    }
+
+    /// Reads the host's next piece of data, no further than its container
+    /// goes, and hands it to the responder.
+    fn receive_piece<B: Bulk, S: Store>(&mut self, bulk: &mut B, store: &mut S) {
+        let wanted = (self.responder.data_wanted() as usize).min(PIECE);
+        let n = bulk.read(BULK_OUT, &mut self.piece[..wanted]);
+        self.responder.receive(store, &self.piece[..n]);
+        if self.responder.data_wanted() == 0 {
             self.sending = Sending::Response;
         }
     }

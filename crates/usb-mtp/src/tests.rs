@@ -10,6 +10,11 @@ use super::*;
 #[derive(Default)]
 struct Card {
     files: Vec<(u32, &'static str, Vec<u8>)>,
+    /// The file being written, and whether it was finished.
+    writing: Option<u32>,
+    finished: Vec<u32>,
+    /// Room for new files, if limited.
+    room: Option<u32>,
     /// Reads fail past this offset.
     fail_at: Option<u32>,
     busy: bool,
@@ -99,6 +104,40 @@ impl Store for Card {
         self.files.retain(|f| f.0 != handle);
         Ok(())
     }
+
+    fn create(&mut self, name: &str, size: u32) -> Result<u32, Failure> {
+        if self.busy {
+            return Err(Failure::Busy);
+        }
+        if self.room.is_some_and(|room| size > room) {
+            return Err(Failure::Full);
+        }
+        if self.files.iter().any(|f| f.1 == name) {
+            return Err(Failure::Refused);
+        }
+        let handle = self.files.iter().map(|f| f.0).max().unwrap_or(0) + 1;
+        let name: &'static str = std::boxed::Box::leak(String::from(name).into_boxed_str());
+        self.files.push((handle, name, Vec::new()));
+        self.writing = Some(handle);
+        Ok(handle)
+    }
+
+    fn write(&mut self, handle: u32, bytes: &[u8]) -> Result<(), Failure> {
+        if self.writing != Some(handle) {
+            return Err(Failure::Gone);
+        }
+        let file = self.files.iter_mut().find(|f| f.0 == handle).unwrap();
+        file.2.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn finish(&mut self, handle: u32) -> Result<(), Failure> {
+        if self.writing.take() != Some(handle) {
+            return Err(Failure::Gone);
+        }
+        self.finished.push(handle);
+        Ok(())
+    }
 }
 
 const IDENTITY: Identity = Identity {
@@ -129,10 +168,11 @@ fn ask_card(
     transaction: u32,
     params: &[u32],
 ) -> (Option<Vec<u8>>, u16, Vec<u32>) {
-    let has_data = r
+    let phase = r
         .command(&command(code, transaction, params), &IDENTITY, card)
         .unwrap();
-    let data = has_data.then(|| {
+    assert_ne!(phase, Phase::FromHost);
+    let data = (phase == Phase::ToHost).then(|| {
         let mut d = Vec::new();
         let mut piece = [0; 100];
         while r.data_left() > 0 {
@@ -240,7 +280,7 @@ fn one_storage_with_its_space() {
     assert_eq!(code, response::OK);
     let d = data.unwrap();
     assert_eq!(u16_at(&d, 0), REMOVABLE_RAM);
-    assert_eq!(u16_at(&d, 4), READ_ONLY_WITH_DELETE);
+    assert_eq!(u16_at(&d, 4), READ_WRITE);
     assert_eq!(u64::from_le_bytes(d[6..14].try_into().unwrap()), 64 << 30);
     assert_eq!(u64::from_le_bytes(d[14..22].try_into().unwrap()), 60 << 30);
     let (description, at) = string(&d, 26);
@@ -448,7 +488,7 @@ fn files_wait_for_the_call_to_end() {
     card.calling = false;
     assert_eq!(
         r.command(&command(op::GET_OBJECT, 5, &[3]), &IDENTITY, &mut card),
-        Some(true)
+        Some(Phase::ToHost)
     );
     let mut piece = [0; 400];
     assert_eq!(r.fill(&mut card, &mut piece), 400);
@@ -471,4 +511,250 @@ fn an_event_names_its_object() {
     assert_eq!(u16_at(&e, 6), event::OBJECT_ADDED);
     assert_eq!(u32_at(&e, 8), 7);
     assert_eq!(u32_at(&e, 12), 3);
+}
+
+/// Send Object Info's dataset for a file `name` of `size` bytes, in
+/// `format`.
+fn info(name: &str, size: u32, format: u16) -> Vec<u8> {
+    let mut d = Vec::new();
+    d.extend_from_slice(&STORAGE_ID.to_le_bytes());
+    d.extend_from_slice(&format.to_le_bytes());
+    d.extend_from_slice(&0u16.to_le_bytes());
+    d.extend_from_slice(&size.to_le_bytes());
+    d.extend_from_slice(&[0; 40]); // thumbnail, image, parent, association, sequence
+    let units: Vec<u16> = name.encode_utf16().collect();
+    d.push(units.len() as u8 + 1);
+    for u in units.iter().chain(&[0]) {
+        d.extend_from_slice(&u.to_le_bytes());
+    }
+    d.extend_from_slice(&[0, 0, 0]); // dates and keywords: empty
+    d
+}
+
+/// Runs a command whose data comes from the host: `data`, taken `piece`
+/// bytes at a time. The response code and parameters.
+fn send_card(
+    r: &mut Responder,
+    card: &mut Card,
+    code: u16,
+    transaction: u32,
+    params: &[u32],
+    data: &[u8],
+    piece: usize,
+) -> (u16, Vec<u32>) {
+    let phase = r
+        .command(&command(code, transaction, params), &IDENTITY, card)
+        .unwrap();
+    assert_eq!(phase, Phase::FromHost);
+    let mut c = Vec::new();
+    let length = (HEADER + data.len()) as u32;
+    c.extend_from_slice(&length.to_le_bytes());
+    c.extend_from_slice(&DATA.to_le_bytes());
+    c.extend_from_slice(&code.to_le_bytes());
+    c.extend_from_slice(&transaction.to_le_bytes());
+    c.extend_from_slice(data);
+    let mut at = 0;
+    while r.data_wanted() > 0 {
+        let n = piece.min(r.data_wanted() as usize).min(c.len() - at);
+        assert!(n > 0, "the responder wants more than the host sends");
+        assert_eq!(r.receive(card, &c[at..at + n]), n);
+        at += n;
+    }
+    assert_eq!(
+        at,
+        (length as usize).min(c.len()),
+        "took the whole container"
+    );
+    let resp = r.response().to_vec();
+    assert_eq!(u32_at(&resp, 8), transaction);
+    let params = resp[HEADER..].chunks(4).map(|c| u32_at(c, 0)).collect();
+    (u16_at(&resp, 6), params)
+}
+
+fn content(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 13 % 251) as u8).collect()
+}
+
+#[test]
+fn a_file_sent_with_its_info_is_kept() {
+    let mut r = opened();
+    let mut card = Card::default();
+    let (code, params) = send_card(
+        &mut r,
+        &mut card,
+        op::SEND_OBJECT_INFO,
+        2,
+        &[STORAGE_ID, ALL],
+        &info("UPDATE.BIN", 1000, UNDEFINED),
+        7,
+    );
+    assert_eq!(code, response::OK);
+    assert_eq!(params, [STORAGE_ID, 0, 1]);
+    let bytes = content(1000);
+    let (code, params) = send_card(&mut r, &mut card, op::SEND_OBJECT, 3, &[], &bytes, 333);
+    assert_eq!((code, params.len()), (response::OK, 0));
+    assert_eq!(card.files, [(1, "UPDATE.BIN", bytes)]);
+    assert_eq!(card.finished, [1]);
+    let (data, code, _) = ask_card(&mut r, &mut card, op::GET_OBJECT_INFO, 4, &[1]);
+    assert_eq!(code, response::OK);
+    let d = data.unwrap();
+    assert_eq!(u32_at(&d, 8), 1000);
+    assert_eq!(string(&d, 52).0, "UPDATE.BIN");
+}
+
+#[test]
+fn an_empty_file_is_kept_too() {
+    // Android makes a file this way, then sends it again with its bytes.
+    let mut r = opened();
+    let mut card = Card::default();
+    let i = info("NOTES.TXT", 0, UNDEFINED);
+    let (code, _) = send_card(&mut r, &mut card, op::SEND_OBJECT_INFO, 2, &[0, 0], &i, 512);
+    assert_eq!(code, response::OK);
+    let (code, _) = send_card(&mut r, &mut card, op::SEND_OBJECT, 3, &[], &[], 512);
+    assert_eq!(code, response::OK);
+    assert_eq!(card.files, [(1, "NOTES.TXT", Vec::new())]);
+    assert_eq!(card.finished, [1]);
+}
+
+#[test]
+fn send_object_needs_its_info_first() {
+    let mut r = opened();
+    let mut card = Card::default();
+    let bytes = content(100);
+    let (code, _) = send_card(&mut r, &mut card, op::SEND_OBJECT, 2, &[], &bytes, 64);
+    assert_eq!(code, response::NO_VALID_OBJECT_INFO);
+    // Once: a second Send Object has no info either.
+    let i = info("A.BIN", 100, UNDEFINED);
+    send_card(&mut r, &mut card, op::SEND_OBJECT_INFO, 3, &[0, 0], &i, 64);
+    send_card(&mut r, &mut card, op::SEND_OBJECT, 4, &[], &bytes, 64);
+    let (code, _) = send_card(&mut r, &mut card, op::SEND_OBJECT, 5, &[], &bytes, 64);
+    assert_eq!(code, response::NO_VALID_OBJECT_INFO);
+    assert_eq!(card.files.len(), 1);
+}
+
+#[test]
+fn new_files_the_store_cannot_keep_are_refused() {
+    let mut r = opened();
+    let mut card = Card::with(&[(1, "CALL0001.WAV", 10)]);
+    card.room = Some(500);
+    let mut try_info = |card: &mut Card, d: &[u8], params: &[u32]| {
+        send_card(&mut r, card, op::SEND_OBJECT_INFO, 2, params, d, 100).0
+    };
+    let folder = info("MUSIC", 0, ASSOCIATION);
+    assert_eq!(
+        try_info(&mut card, &folder, &[0, 0]),
+        response::ACCESS_DENIED
+    );
+    let accented = info("caf\u{e9}.txt", 1, UNDEFINED);
+    assert_eq!(
+        try_info(&mut card, &accented, &[0, 0]),
+        response::ACCESS_DENIED
+    );
+    let taken = info("CALL0001.WAV", 1, UNDEFINED);
+    assert_eq!(
+        try_info(&mut card, &taken, &[0, 0]),
+        response::ACCESS_DENIED
+    );
+    let large = info("BIG.BIN", 501, UNDEFINED);
+    assert_eq!(try_info(&mut card, &large, &[0, 0]), response::STORE_FULL);
+    let fine = info("OK.BIN", 1, UNDEFINED);
+    assert_eq!(
+        try_info(&mut card, &fine, &[7, 0]),
+        response::INVALID_STORAGE_ID
+    );
+    assert_eq!(
+        try_info(&mut card, &fine, &[0, 5]),
+        response::INVALID_PARENT_OBJECT
+    );
+    card.busy = true;
+    assert_eq!(try_info(&mut card, &fine, &[0, 0]), response::DEVICE_BUSY);
+    assert_eq!(card.files.len(), 1);
+}
+
+#[test]
+fn a_file_cut_short_keeps_what_came() {
+    let mut r = opened();
+    let mut card = Card::default();
+    let i = info("A.BIN", 1000, UNDEFINED);
+    send_card(&mut r, &mut card, op::SEND_OBJECT_INFO, 2, &[0, 0], &i, 100);
+    let bytes = content(600);
+    let (code, _) = send_card(&mut r, &mut card, op::SEND_OBJECT, 3, &[], &bytes, 100);
+    assert_eq!(code, response::INCOMPLETE_TRANSFER);
+    assert_eq!(card.files[0].2, bytes);
+    assert_eq!(card.finished, [1]);
+}
+
+#[test]
+fn a_file_the_host_abandons_is_ended() {
+    let mut r = opened();
+    let mut card = Card::default();
+    let i = info("A.BIN", 1000, UNDEFINED);
+    send_card(&mut r, &mut card, op::SEND_OBJECT_INFO, 2, &[0, 0], &i, 100);
+    r.command(&command(op::SEND_OBJECT, 3, &[]), &IDENTITY, &mut card);
+    let mut c = Vec::new();
+    c.extend_from_slice(&1012u32.to_le_bytes());
+    c.extend_from_slice(&DATA.to_le_bytes());
+    c.extend_from_slice(&op::SEND_OBJECT.to_le_bytes());
+    c.extend_from_slice(&3u32.to_le_bytes());
+    c.extend_from_slice(&content(300));
+    assert_eq!(r.receive(&mut card, &c), c.len());
+    assert_eq!(r.data_wanted(), 700);
+    r.abandon(&mut card);
+    assert_eq!(r.data_wanted(), 0);
+    assert_eq!(card.finished, [1]);
+    assert_eq!(card.files[0].2, content(300));
+}
+
+#[test]
+fn a_file_announced_before_a_reset_is_ended() {
+    let mut r = opened();
+    let mut card = Card::default();
+    let i = info("A.BIN", 1000, UNDEFINED);
+    send_card(&mut r, &mut card, op::SEND_OBJECT_INFO, 2, &[0, 0], &i, 100);
+    r.reset();
+    r.abandon(&mut card);
+    assert_eq!(card.finished, [1]);
+}
+
+#[test]
+fn a_store_that_takes_no_files_refuses_them() {
+    struct ReadOnly;
+    impl Store for ReadOnly {
+        fn ready(&mut self) -> bool {
+            true
+        }
+        fn can_transfer(&mut self) -> bool {
+            true
+        }
+        fn space(&mut self) -> (u64, u64) {
+            (0, 0)
+        }
+        fn next(&mut self, _: u32) -> Result<Option<Object>, Failure> {
+            Ok(None)
+        }
+        fn object(&mut self, _: u32) -> Result<Object, Failure> {
+            Err(Failure::Gone)
+        }
+        fn read(&mut self, _: u32, _: u32, _: &mut [u8]) -> Result<usize, Failure> {
+            Err(Failure::Gone)
+        }
+        fn delete(&mut self, _: u32) -> Result<(), Failure> {
+            Err(Failure::Gone)
+        }
+    }
+    let mut r = opened();
+    r.command(
+        &command(op::SEND_OBJECT_INFO, 2, &[0, 0]),
+        &IDENTITY,
+        &mut ReadOnly,
+    );
+    let i = info("A.BIN", 1, UNDEFINED);
+    let mut c = Vec::new();
+    c.extend_from_slice(&((HEADER + i.len()) as u32).to_le_bytes());
+    c.extend_from_slice(&DATA.to_le_bytes());
+    c.extend_from_slice(&op::SEND_OBJECT_INFO.to_le_bytes());
+    c.extend_from_slice(&2u32.to_le_bytes());
+    c.extend_from_slice(&i);
+    r.receive(&mut ReadOnly, &c);
+    assert_eq!(u16_at(r.response(), 6), response::ACCESS_DENIED);
 }
