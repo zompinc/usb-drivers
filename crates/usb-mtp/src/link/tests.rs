@@ -97,11 +97,17 @@ struct Host {
 impl Bulk for Host {
     fn read(&mut self, address: u8, bytes: &mut [u8]) -> usize {
         assert_eq!(address, BULK_OUT);
-        let Some(packet) = self.out.pop_front() else {
+        // A stream, as the controller's buffer is: what does not fit
+        // waits for the next read.
+        let Some(mut packet) = self.out.pop_front() else {
             return 0;
         };
-        bytes[..packet.len()].copy_from_slice(&packet);
-        packet.len()
+        let n = packet.len().min(bytes.len());
+        bytes[..n].copy_from_slice(&packet[..n]);
+        if n < packet.len() {
+            self.out.push_front(packet.split_off(n));
+        }
+        n
     }
 
     fn write(&mut self, address: u8, bytes: &[u8]) -> usize {
@@ -360,4 +366,185 @@ fn too_many_events_drop_the_oldest() {
     run(&mut link, &mut host);
     let handles: Vec<_> = host.events.iter().map(|e| event_of(e).2).collect();
     assert_eq!(handles, [3, 4, 5, 6]);
+}
+
+/// A store that takes one new file.
+#[derive(Default)]
+struct Inbox {
+    name: std::string::String,
+    bytes: Vec<u8>,
+    writing: bool,
+    finished: bool,
+    not_ready: bool,
+}
+
+impl Store for Inbox {
+    fn ready(&mut self) -> bool {
+        !self.not_ready
+    }
+
+    fn can_transfer(&mut self) -> bool {
+        true
+    }
+
+    fn space(&mut self) -> (u64, u64) {
+        (1 << 30, 1 << 29)
+    }
+
+    fn next(&mut self, _: u32) -> Result<Option<Object>, Failure> {
+        Ok(None)
+    }
+
+    fn object(&mut self, _: u32) -> Result<Object, Failure> {
+        Err(Failure::Gone)
+    }
+
+    fn read(&mut self, _: u32, _: u32, _: &mut [u8]) -> Result<usize, Failure> {
+        Err(Failure::Gone)
+    }
+
+    fn delete(&mut self, _: u32) -> Result<(), Failure> {
+        Err(Failure::Gone)
+    }
+
+    fn create(&mut self, name: &str, _: u32) -> Result<u32, Failure> {
+        self.name = name.into();
+        self.writing = true;
+        Ok(5)
+    }
+
+    fn write(&mut self, handle: u32, bytes: &[u8]) -> Result<(), Failure> {
+        assert!(self.ready(), "written only when ready");
+        assert!(self.writing && handle == 5);
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn finish(&mut self, handle: u32) -> Result<(), Failure> {
+        assert!(self.writing && handle == 5);
+        self.writing = false;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+/// A data container for `code`, in 512-byte packets.
+fn data_packets(code: u16, transaction: u32, body: &[u8]) -> Vec<Vec<u8>> {
+    let mut c = Vec::new();
+    c.extend_from_slice(&((12 + body.len()) as u32).to_le_bytes());
+    c.extend_from_slice(&2u16.to_le_bytes());
+    c.extend_from_slice(&code.to_le_bytes());
+    c.extend_from_slice(&transaction.to_le_bytes());
+    c.extend_from_slice(body);
+    c.chunks(512).map(<[u8]>::to_vec).collect()
+}
+
+/// Send Object Info's dataset for `name`, `size` bytes.
+fn info(name: &str, size: u32) -> Vec<u8> {
+    let mut d = Vec::new();
+    d.extend_from_slice(&[0; 8]);
+    d.extend_from_slice(&size.to_le_bytes());
+    d.extend_from_slice(&[0; 40]);
+    d.push(name.len() as u8 + 1);
+    for b in name.bytes().chain([0]) {
+        d.extend_from_slice(&u16::from(b).to_le_bytes());
+    }
+    d.extend_from_slice(&[0, 0, 0]);
+    d
+}
+
+fn responses(host: &Host) -> Vec<u16> {
+    host.sent.iter().map(|t| kind_and_code(&t.0).1).collect()
+}
+
+#[test]
+fn a_file_from_the_host_is_taken_in_pieces_and_the_next_command_kept() {
+    let (mut link, mut host) = (Link::new(), Host::default());
+    let mut inbox = Inbox::default();
+    let body: Vec<u8> = (0..10_000).map(byte).collect();
+    host.out.push_back(command(op::OPEN_SESSION, 0, &[1]));
+    host.out
+        .push_back(command(op::SEND_OBJECT_INFO, 1, &[0, 0xFFFF_FFFF]));
+    host.out.extend(data_packets(
+        op::SEND_OBJECT_INFO,
+        1,
+        &info("UPDATE.BIN", 10_000),
+    ));
+    host.out.push_back(command(op::SEND_OBJECT, 2, &[]));
+    host.out.extend(data_packets(op::SEND_OBJECT, 2, &body));
+    // 10012 bytes is not a whole number of packets: no empty one.
+    host.out.push_back(command(op::OPEN_SESSION, 3, &[1]));
+    for _ in 0..100 {
+        link.poll(&mut host, &IDENTITY, &mut inbox);
+        host.send();
+    }
+    assert_eq!(
+        responses(&host),
+        [
+            response::OK,
+            response::OK,
+            response::OK,
+            response::SESSION_ALREADY_OPEN
+        ]
+    );
+    assert_eq!(inbox.name, "UPDATE.BIN");
+    assert_eq!(inbox.bytes, body);
+    assert!(inbox.finished);
+}
+
+#[test]
+fn a_file_waits_for_the_storage() {
+    let (mut link, mut host) = (Link::new(), Host::default());
+    let mut inbox = Inbox::default();
+    host.out.push_back(command(op::OPEN_SESSION, 0, &[1]));
+    host.out
+        .push_back(command(op::SEND_OBJECT_INFO, 1, &[0, 0]));
+    host.out
+        .extend(data_packets(op::SEND_OBJECT_INFO, 1, &info("A.BIN", 100)));
+    host.out.push_back(command(op::SEND_OBJECT, 2, &[]));
+    host.out.extend(data_packets(op::SEND_OBJECT, 2, &[7; 100]));
+    for _ in 0..10 {
+        link.poll(&mut host, &IDENTITY, &mut inbox);
+        host.send();
+    }
+    // Stalled mid-file: nothing more is read.
+    inbox.not_ready = true;
+    host.out.push_front(std::vec![0xEE; 1]);
+    let waiting = host.out.len();
+    for _ in 0..10 {
+        link.poll(&mut host, &IDENTITY, &mut inbox);
+    }
+    assert_eq!(host.out.len(), waiting);
+    host.out.pop_front();
+    inbox.not_ready = false;
+    for _ in 0..20 {
+        link.poll(&mut host, &IDENTITY, &mut inbox);
+        host.send();
+    }
+    assert_eq!(responses(&host), [response::OK; 3]);
+    assert_eq!(inbox.bytes, [7; 100]);
+}
+
+#[test]
+fn a_cancel_mid_file_ends_it_with_what_came() {
+    let (mut link, mut host) = (Link::new(), Host::default());
+    let mut inbox = Inbox::default();
+    host.out.push_back(command(op::OPEN_SESSION, 0, &[1]));
+    host.out
+        .push_back(command(op::SEND_OBJECT_INFO, 1, &[0, 0]));
+    host.out
+        .extend(data_packets(op::SEND_OBJECT_INFO, 1, &info("A.BIN", 5000)));
+    host.out.push_back(command(op::SEND_OBJECT, 2, &[]));
+    let packets = data_packets(op::SEND_OBJECT, 2, &[9; 5000]);
+    host.out.extend(packets[..4].iter().cloned());
+    for _ in 0..20 {
+        link.poll(&mut host, &IDENTITY, &mut inbox);
+        host.send();
+    }
+    assert!(inbox.writing);
+    link.reset(Request::Cancel);
+    link.poll(&mut host, &IDENTITY, &mut inbox);
+    assert!(inbox.finished);
+    assert_eq!(inbox.bytes.len(), 4 * 512 - 12);
+    assert!(!link.busy());
 }
