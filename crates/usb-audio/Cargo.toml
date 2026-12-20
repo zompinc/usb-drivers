@@ -1,0 +1,14 @@
+[package]
+name = "usb-audio"
+description = "A USB Audio Class 2.0 headset function: 48 kHz mono both ways, asynchronous with feedback, for any controller"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license.workspace = true
+publish = false
+
+[dependencies]
+usb-function = { workspace = true }
+
+[lints]
+workspace = true
