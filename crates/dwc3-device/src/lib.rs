@@ -70,6 +70,7 @@
 
 pub mod controller;
 mod endpoint;
+mod endpoints;
 mod ep0;
 pub mod event;
 mod isochronous;

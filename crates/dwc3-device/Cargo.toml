@@ -1,7 +1,7 @@
 [package]
 name = "dwc3-device"
 description = "A Synopsys DWC3 USB controller in device mode, as logic over registers and DMA memory"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.99"
 license.workspace = true

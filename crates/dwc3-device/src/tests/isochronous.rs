@@ -4,7 +4,9 @@
 
 use std::vec::Vec;
 
-use usb_function::{Effect, EndpointInfo, Function, Reply, Setup, Speed, Status, TransferKind};
+use usb_function::{
+    Effect, EndpointInfo, Endpoints, Function, Reply, Setup, Speed, Status, TransferKind,
+};
 
 use super::rig::{ADDRESS, Rig};
 use crate::layout::ISO_TRBS;
@@ -222,6 +224,51 @@ fn packets_go_to_the_host_each_interval() {
         "{}",
         lost(&rig, MICROPHONE_PHYSICAL)
     );
+    rig.assert_clean();
+}
+
+/// An audio class's side of a stream, on any controller: keeps the
+/// microphone's queue full and takes the speaker's packets.
+fn stream<E: Endpoints>(
+    endpoints: &mut E,
+    next: &mut usize,
+    got: &mut Vec<Vec<u8>>,
+) -> Result<(), E::Error> {
+    while endpoints.iso_space(MICROPHONE) > 0 {
+        if !endpoints.iso_write(MICROPHONE, &packet(*next, 96))? {
+            break;
+        }
+        *next += 1;
+    }
+    let mut bytes = [0; PACKET as usize];
+    while let Some(length) = endpoints.iso_read(SPEAKER, &mut bytes)? {
+        got.push(bytes[..length].to_vec());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_class_streams_through_the_endpoints_trait() {
+    let mut rig = configured(true);
+    set_interface(&mut rig, 1, 1);
+    set_interface(&mut rig, 2, 1);
+    open(&rig, &[SPEAKER_PHYSICAL, MICROPHONE_PHYSICAL]);
+    let (mut next, mut sent, mut got) = (0, 0, Vec::new());
+    for frame in 0..8 * 200 {
+        if frame % 8 == 7 {
+            rig.model
+                .borrow_mut()
+                .iso_send(SPEAKER_PHYSICAL, &packet(sent, 96));
+            sent += 1;
+        }
+        tick(&mut rig);
+        stream(&mut rig.controller, &mut next, &mut got).expect("streams");
+    }
+    let packets = received(&rig, MICROPHONE_PHYSICAL);
+    assert!(packets.len() >= 195, "to the host: {}", packets.len());
+    assert!(in_order(&packets), "to the host in order");
+    assert!(got.len() >= 190, "from the host: {}", got.len());
+    assert!(in_order(&got), "from the host in order");
     rig.assert_clean();
 }
 

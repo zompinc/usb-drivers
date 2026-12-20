@@ -34,6 +34,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acm;
+pub mod endpoints;
 pub mod setup;
 pub mod standard;
 
@@ -43,6 +44,7 @@ extern crate std;
 #[cfg(test)]
 mod tests;
 
+pub use endpoints::Endpoints;
 pub use setup::Setup;
 
 /// The speed the bus came up at, which decides the descriptors' packet

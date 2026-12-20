@@ -3,6 +3,7 @@
 use std::vec;
 use std::vec::Vec;
 
+use usb_function::Endpoints;
 use usb_function::acm::{DATA_IN, DATA_OUT, NOTIFY_IN, serial_state};
 
 use super::rig::Rig;
@@ -26,6 +27,33 @@ fn reads(rig: &Rig, physical: usize) -> Vec<Vec<u8>> {
 
 fn counting(length: usize) -> Vec<u8> {
     (0..length).map(|at| (at % 251) as u8).collect()
+}
+
+/// A class's side of a serial port, on any controller: says hello and
+/// takes what came back.
+fn hello<E: Endpoints>(endpoints: &mut E, reply: &mut [u8]) -> Result<(usize, usize), E::Error> {
+    let sent = endpoints.write(DATA_IN, b"hello\n")?;
+    let got = endpoints.read(DATA_OUT, reply)?;
+    Ok((sent, got))
+}
+
+#[test]
+fn a_class_moves_bytes_through_the_endpoints_trait() {
+    let mut rig = enumerated(true);
+    let mut reply = [0; 8];
+    assert_eq!(
+        hello(&mut rig.controller, &mut reply),
+        Ok((6, 0)),
+        "nothing back yet"
+    );
+    rig.pump();
+    assert_eq!(reads(&rig, IN), [b"hello\n".to_vec()], "the host read it");
+    assert_eq!(
+        Endpoints::pending(&rig.controller, DATA_IN),
+        0,
+        "nothing waits"
+    );
+    rig.assert_clean();
 }
 
 #[test]
