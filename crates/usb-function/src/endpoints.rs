@@ -9,6 +9,21 @@
 //! Every method returns at once: what was taken or received, 0 or `None`
 //! when nothing was, and `false` when a packet does not fit now. A caller
 //! polls again later; nothing here waits.
+//!
+//! # Transfers
+//!
+//! Classes rely on where a bulk transfer ends, so an implementation keeps
+//! to this:
+//!
+//! - What [`Endpoints::write`] takes while nothing is pending goes to the
+//!   host as one transfer, ended by a short packet or, when it is a whole
+//!   number of packets, by a zero-length packet, unless
+//!   [`Endpoints::set_zero_length_packets`] turned those off. A host that
+//!   reads a message a part at a time (adb, MTP's data phase) sees the
+//!   transfer's end where the class meant it.
+//! - [`Endpoints::read`] is a byte stream: packet and transfer boundaries
+//!   are not kept, and what does not fit `bytes` waits for the next read.
+//! - Isochronous packets keep their boundaries: one per interval.
 
 /// The data side of a controller's endpoints, by endpoint address (bit 7
 /// set for IN).
@@ -19,7 +34,8 @@ pub trait Endpoints {
 
     /// Queue `bytes` on the bulk or interrupt IN endpoint `address`: how
     /// many were taken, fewer when its buffer is full and 0 when the
-    /// endpoint is not enabled.
+    /// endpoint is not enabled. Taken while nothing is pending, they go as
+    /// one transfer (see the module's docs).
     ///
     /// # Errors
     ///
@@ -27,7 +43,8 @@ pub trait Endpoints {
     fn write(&mut self, address: u8, bytes: &[u8]) -> Result<usize, Self::Error>;
 
     /// Take what the bulk or interrupt OUT endpoint `address` has received
-    /// into `bytes`: how many, 0 if nothing waits.
+    /// into `bytes`: how many, 0 if nothing waits. A byte stream: what does
+    /// not fit waits for the next read.
     ///
     /// # Errors
     ///
