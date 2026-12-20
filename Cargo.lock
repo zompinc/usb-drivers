@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "dwc3-device"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "usb-function",
 ]
@@ -46,7 +46,7 @@ version = "0.1.0"
 
 [[package]]
 name = "usb-function"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "xhci-host"

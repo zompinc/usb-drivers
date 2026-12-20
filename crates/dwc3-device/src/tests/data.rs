@@ -3,7 +3,9 @@
 use std::vec;
 use std::vec::Vec;
 
+use usb_function::Endpoints;
 use usb_function::acm::{DATA_IN, DATA_OUT, NOTIFY_IN, serial_state};
+use usb_function::endpoints::done;
 
 use super::rig::Rig;
 use crate::layout::ENDPOINT_BYTES;
@@ -26,6 +28,33 @@ fn reads(rig: &Rig, physical: usize) -> Vec<Vec<u8>> {
 
 fn counting(length: usize) -> Vec<u8> {
     (0..length).map(|at| (at % 251) as u8).collect()
+}
+
+/// A class's side of a serial port, on any controller: says hello and
+/// takes what came back.
+fn hello<E: Endpoints>(endpoints: &mut E, reply: &mut [u8]) -> Result<(usize, usize), E::Error> {
+    let sent = endpoints.write(DATA_IN, b"hello\n").map_err(|f| f.error)?;
+    let got = endpoints.read(DATA_OUT, reply).map_err(|f| f.error)?;
+    Ok((sent, got))
+}
+
+#[test]
+fn a_class_moves_bytes_through_the_endpoints_trait() {
+    let mut rig = enumerated(true);
+    let mut reply = [0; 8];
+    assert_eq!(
+        hello(&mut rig.controller, &mut reply),
+        Ok((6, 0)),
+        "nothing back yet"
+    );
+    rig.pump();
+    assert_eq!(reads(&rig, IN), [b"hello\n".to_vec()], "the host read it");
+    assert_eq!(
+        Endpoints::pending(&rig.controller, DATA_IN),
+        0,
+        "nothing waits"
+    );
+    rig.assert_clean();
 }
 
 #[test]
@@ -308,4 +337,44 @@ fn discard_drops_what_waits() {
     rig.pump();
     assert!(reads(&rig, IN).is_empty(), "nothing sent");
     rig.assert_clean();
+}
+
+/// A class's loop: writes until all of `bytes` is taken, carrying on past
+/// a failure with what it took, three tries at most.
+fn send_all<E: Endpoints>(endpoints: &mut E, bytes: &[u8]) {
+    let mut sent = 0;
+    for _ in 0..3 {
+        if sent == bytes.len() {
+            break;
+        }
+        sent += done(endpoints.write(DATA_IN, &bytes[sent..]));
+    }
+}
+
+/// [`send_all`]'s reading half: what came, failures or not.
+fn receive_all<E: Endpoints>(endpoints: &mut E) -> Vec<u8> {
+    let mut got = Vec::new();
+    let mut buffer = [0; 64];
+    for _ in 0..3 {
+        let n = done(endpoints.read(DATA_OUT, &mut buffer));
+        got.extend_from_slice(&buffer[..n]);
+    }
+    got
+}
+
+#[test]
+fn a_write_whose_transfer_fails_to_start_is_not_queued_again() {
+    let mut rig = enumerated(true);
+    rig.model.borrow_mut().wedged_command = true;
+    send_all(&mut rig.controller, b"hello\n");
+    assert_eq!(rig.controller.pending(DATA_IN), 6, "queued once");
+}
+
+#[test]
+fn a_read_whose_next_transfer_fails_to_start_keeps_its_bytes() {
+    let mut rig = enumerated(true);
+    rig.model.borrow_mut().host_write(OUT, b"ls -l\n", 512);
+    rig.pump();
+    rig.model.borrow_mut().wedged_command = true;
+    assert_eq!(receive_all(&mut rig.controller), b"ls -l\n", "none lost");
 }
