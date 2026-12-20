@@ -34,6 +34,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acm;
+pub mod control;
 pub mod endpoints;
 pub mod setup;
 pub mod standard;
@@ -44,6 +45,7 @@ extern crate std;
 #[cfg(test)]
 mod tests;
 
+pub use control::{Stage, plan};
 pub use endpoints::{Endpoints, Failed};
 pub use setup::Setup;
 

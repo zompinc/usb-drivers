@@ -27,7 +27,7 @@
 //! stage; endpoints configured; a halt -- is done before its status stage
 //! is started, so the host does not see the request done before it is.
 
-use usb_function::{Effect, Function, Reply, Setup, Status};
+use usb_function::{Effect, Function, Setup, Stage, Status, plan};
 
 use crate::controller::{Controller, Notice};
 use crate::event::{CONTROL_DATA, CONTROL_STATUS, EndpointEvent};
@@ -50,15 +50,6 @@ pub(crate) enum Phase {
     AwaitStatus,
     /// A status stage's TRB is started.
     Status,
-}
-
-/// What the function's answer comes to, once any IN data is in memory.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Plan {
-    In(usize),
-    Out(usize),
-    Ack(Effect),
-    Stall,
 }
 
 /// Endpoint 0's state.
@@ -174,32 +165,22 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let mut bytes = [0; 8];
         self.memory.read_bytes(SETUP, &mut bytes);
         let setup = Setup::parse(bytes);
-        let length = usize::from(setup.length);
-        let plan = match function.setup(&setup) {
-            Reply::In(data) => Plan::In(self.ep0_fill(data, length)),
-            Reply::Out(wanted) => Plan::Out(wanted.min(length).min(EP0_BYTES)),
-            Reply::Ack(effect) => Plan::Ack(effect),
-            Reply::Stall => Plan::Stall,
-        };
-        match plan {
-            _ if length == 0 && plan != Plan::Stall => {
-                let effect = match plan {
-                    Plan::Ack(effect) => effect,
-                    _ => Effect::None,
-                };
-                self.ep0_effect(effect, function, notice)
+        let reply = function.setup(&setup);
+        match plan(&setup, reply, EP0_BYTES, self.ep0.max_packet) {
+            Stage::Status(effect) => self.ep0_effect(effect, function, notice),
+            Stage::In { data, zero_packet } => {
+                let filled = self.ep0_fill(data);
+                self.ep0_data_in(filled, zero_packet)
             }
-            Plan::In(filled) if setup.is_in() => self.ep0_data_in(filled, length),
-            Plan::Out(wanted) if !setup.is_in() && wanted > 0 => self.ep0_data_out(wanted),
-            _ => self.ep0_stall_and_restart(),
+            Stage::Out(wanted) => self.ep0_data_out(wanted),
+            Stage::Stall => self.ep0_stall_and_restart(),
         }
     }
 
     /// Copy an IN stage's bytes into the data buffer, and clean them: how
     /// many.
-    fn ep0_fill(&mut self, data: &[u8], length: usize) -> usize {
-        let filled = data.len().min(length).min(EP0_BYTES);
-        let (data, _) = data.split_at(filled);
+    fn ep0_fill(&mut self, data: &[u8]) -> usize {
+        let filled = data.len();
         // The controller may have written here in an OUT stage since.
         self.memory.invalidate(EP0_DATA, filled);
         self.memory.write_bytes(EP0_DATA, data);
@@ -244,13 +225,10 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         Ok(())
     }
 
-    /// Start an IN data stage of `filled` bytes, for a request that asked
-    /// for `length`.
-    fn ep0_data_in(&mut self, filled: usize, length: usize) -> Result<(), Error> {
+    /// Start an IN data stage of `filled` bytes, ended by a zero-length
+    /// packet if `zero_packet`.
+    fn ep0_data_in(&mut self, filled: usize, zero_packet: bool) -> Result<(), Error> {
         let buffer = self.address(EP0_DATA)?;
-        let short_of_asked = filled < length;
-        let zero_packet =
-            filled > 0 && short_of_asked && filled.is_multiple_of(self.ep0.max_packet);
         self.ep0_take_trbs();
         if zero_packet {
             Trb::new(buffer, filled, TRB_DATA, CHN | ISP_IMI).write(&mut self.memory, EP0_TRBS);
