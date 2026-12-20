@@ -7,7 +7,7 @@
 //! container. [`Responder::command`] takes a command's bytes;
 //! [`Responder::fill`] then hands out the data container a piece at a time,
 //! as a file is too large to hold, and [`Responder::response`] the
-//! response. The transport (USB bulk endpoints, in [`crate::usb::mtp`]) is
+//! response. The transport (USB bulk endpoints, in [`link`]) is
 //! not this module's business.
 //!
 //! What the board offers is one storage of files through [`Store`]: the
@@ -15,6 +15,10 @@
 //! Info, then Send Object, whose data comes from the host:
 //! [`Responder::receive`]). Nothing tells files apart by kind or puts them
 //! in folders: all are in the root.
+
+#![no_std]
+
+pub mod link;
 
 #[cfg(test)]
 mod tests;
@@ -184,13 +188,16 @@ impl Object {
     /// Its name.
     #[must_use]
     pub fn name(&self) -> &str {
-        let name = &self.name[..usize::from(self.name_len).min(self.name.len())];
+        let name = part(&self.name, 0, usize::from(self.name_len));
         core::str::from_utf8(name).unwrap_or("")
     }
 
     fn format(&self) -> u16 {
         let name = self.name().as_bytes();
-        let ext = name.len().checked_sub(4).map(|at| &name[at..]);
+        let ext = name
+            .len()
+            .checked_sub(4)
+            .map(|at| part(name, at, name.len()));
         if ext.is_some_and(|ext| ext.eq_ignore_ascii_case(b".wav")) {
             WAV
         } else {
@@ -460,7 +467,7 @@ impl Responder {
         self.incoming = None;
         let announced = self.new_object.take().map(|(handle, _)| handle);
         if let Some(handle) = self.writing.take().or(announced) {
-            store.finish(handle).ok();
+            let _ = store.finish(handle);
         }
     }
 
@@ -586,9 +593,9 @@ impl Responder {
         while used < bytes.len() && self.data_wanted() > 0 {
             let at = self.sent as usize;
             let k = (self.data_wanted() as usize).min(bytes.len() - used);
-            let chunk = &bytes[used..used + k];
+            let chunk = part(bytes, used, used + k);
             if at < HEADER {
-                self.head[at..at + k].copy_from_slice(chunk);
+                part_mut(&mut self.head, at, at + k).copy_from_slice(chunk);
                 if at + k == HEADER {
                     self.start_incoming();
                 }
@@ -629,9 +636,9 @@ impl Responder {
         match self.incoming {
             Some(Incoming::ObjectInfo) => {
                 // A longer dataset than this keeps: its tail is keywords.
-                let room = &mut self.data[offset.min(DATA_BYTES)..];
+                let room = part_mut(&mut self.data, offset, DATA_BYTES);
                 let k = room.len().min(chunk.len());
-                room[..k].copy_from_slice(&chunk[..k]);
+                part_mut(room, 0, k).copy_from_slice(part(chunk, 0, k));
             }
             Some(Incoming::Object {
                 handle,
@@ -652,10 +659,10 @@ impl Responder {
         match self.incoming.take() {
             Some(Incoming::ObjectInfo) if self.code == response::OK => {
                 let length = (received as usize).min(DATA_BYTES);
-                match new_object(&self.data[..length]) {
+                match new_object(part(&self.data, 0, length)) {
                     Err(code) => self.code = code,
                     Ok((name, name_len, size)) => {
-                        let name = core::str::from_utf8(&name[..name_len]).unwrap_or("");
+                        let name = core::str::from_utf8(part(&name, 0, name_len)).unwrap_or("");
                         match store.create(name, size) {
                             Ok(handle) => {
                                 self.new_object = Some((handle, size));
@@ -699,52 +706,15 @@ impl Responder {
         while n < out.len() && self.sent < self.total {
             let at = self.sent as usize;
             let left = (self.total - self.sent) as usize;
-            let room = &mut out[n..];
-            let room_len = room.len().min(left);
-            let room = &mut room[..room_len];
+            let room = part_mut(out, n, n + left);
             let wrote = if at < self.head_len {
-                let k = room_len.min(self.head_len - at);
-                room[..k].copy_from_slice(&self.head[at..at + k]);
+                let k = room.len().min(self.head_len - at);
+                part_mut(room, 0, k).copy_from_slice(part(&self.head, at, at + k));
                 k
             } else {
-                match self.body {
-                    Body::Dataset => {
-                        room.copy_from_slice(&self.data[at..at + room_len]);
-                        room_len
-                    }
-                    Body::Handles { after } => {
-                        if room_len < 4 {
-                            break;
-                        }
-                        let handle = match store.next(after) {
-                            Ok(Some(o)) if !self.short => o.handle,
-                            _ => {
-                                self.short = true;
-                                0
-                            }
-                        };
-                        self.body = Body::Handles { after: handle };
-                        room[..4].copy_from_slice(&handle.to_le_bytes());
-                        4
-                    }
-                    Body::Object { handle, offset } => {
-                        #[expect(clippy::cast_possible_truncation, reason = "16")]
-                        let from = offset + self.sent - self.head_len as u32;
-                        let k = if self.short || !store.can_transfer() {
-                            0
-                        } else {
-                            store.read(handle, from, room).unwrap_or(0)
-                        };
-                        if k == 0 {
-                            // Gone or failed: the length is promised, so
-                            // zeros, and a response that says so.
-                            self.short = true;
-                            room.fill(0);
-                            room_len
-                        } else {
-                            k
-                        }
-                    }
+                match self.fill_body(store, at, room) {
+                    Some(wrote) => wrote,
+                    None => break,
                 }
             };
             n += wrote;
@@ -754,6 +724,51 @@ impl Responder {
             }
         }
         n
+    }
+
+    /// Puts the body's next bytes, from `at` in the container, in `room`:
+    /// how many, or `None` when `room` is too small for the next.
+    fn fill_body<S: Store>(&mut self, store: &mut S, at: usize, room: &mut [u8]) -> Option<usize> {
+        let room_len = room.len();
+        match self.body {
+            Body::Dataset => {
+                room.copy_from_slice(part(&self.data, at, at + room_len));
+                Some(room_len)
+            }
+            Body::Handles { after } => {
+                if room_len < 4 {
+                    return None;
+                }
+                let handle = match store.next(after) {
+                    Ok(Some(o)) if !self.short => o.handle,
+                    _ => {
+                        self.short = true;
+                        0
+                    }
+                };
+                self.body = Body::Handles { after: handle };
+                part_mut(room, 0, 4).copy_from_slice(&handle.to_le_bytes());
+                Some(4)
+            }
+            Body::Object { handle, offset } => {
+                #[expect(clippy::cast_possible_truncation, reason = "16")]
+                let from = offset + self.sent - self.head_len as u32;
+                let k = if self.short || !store.can_transfer() {
+                    0
+                } else {
+                    store.read(handle, from, room).unwrap_or(0)
+                };
+                if k == 0 {
+                    // Gone or failed: the length is promised, so zeros, and a
+                    // response that says so.
+                    self.short = true;
+                    room.fill(0);
+                    Some(room_len)
+                } else {
+                    Some(k)
+                }
+            }
+        }
     }
 
     /// The response container, once the data is out.
@@ -768,12 +783,12 @@ impl Responder {
         writer.u16(RESPONSE);
         writer.u16(code);
         writer.u32(self.transaction);
-        for &p in &self.params[..self.params_len] {
+        for &p in part(&self.params, 0, self.params_len) {
             writer.u32(p);
         }
         let length = writer.at;
         put_u32(&mut self.response, 0, len32(length));
-        &self.response[..length]
+        part(&self.response, 0, length)
     }
 
     /// A dataset written to `self.data` after the header: the outcome
@@ -952,12 +967,12 @@ fn new_object(d: &[u8]) -> Result<([u8; NAME_BYTES], usize, u32), u16> {
         return Err(response::ACCESS_DENIED);
     }
     let size = u32_at(d, 8);
-    let units = usize::from(d[NAME_AT]).saturating_sub(1);
+    let units = usize::from(d.get(NAME_AT).copied().unwrap_or(0)).saturating_sub(1);
     let mut name = [0; NAME_BYTES];
     if units == 0 || units > NAME_BYTES || d.len() < NAME_AT + 1 + 2 * units {
         return Err(response::ACCESS_DENIED);
     }
-    for (i, c) in name[..units].iter_mut().enumerate() {
+    for (i, c) in name.iter_mut().take(units).enumerate() {
         let unit = u16_at(d, NAME_AT + 1 + 2 * i);
         match u8::try_from(unit) {
             Ok(b) if b.is_ascii() && b != 0 => *c = b,
@@ -983,7 +998,7 @@ fn date_time((date, time): (u16, u16)) -> [u8; 15] {
         if i == 3 {
             at += 1; // the T
         }
-        for d in out[at..at + digits].iter_mut().rev() {
+        for d in out.iter_mut().skip(at).take(digits).rev() {
             *d = b'0' + (value % 10) as u8;
             value /= 10;
         }
@@ -1083,7 +1098,7 @@ impl<'a> Writer<'a> {
     /// the units; an empty string is one zero byte. ASCII only, at most
     /// 254 characters.
     fn string(&mut self, text: &str) {
-        let text = &text.as_bytes()[..text.len().min(254)];
+        let text = part(text.as_bytes(), 0, 254);
         if text.is_empty() {
             self.put(&[0]);
             return;
@@ -1097,20 +1112,49 @@ impl<'a> Writer<'a> {
     }
 }
 
+/// `items[from..to]`, cut to what there is. The bounds here come from
+/// lengths this module keeps, so the cut never happens; it stands in for a
+/// panic, which firmware cannot afford.
+pub(crate) fn part<T>(items: &[T], from: usize, to: usize) -> &[T] {
+    let to = to.min(items.len());
+    items.get(from.min(to)..to).unwrap_or_default()
+}
+
+/// [`part`], to write.
+pub(crate) fn part_mut<T>(items: &mut [T], from: usize, to: usize) -> &mut [T] {
+    let to = to.min(items.len());
+    items.get_mut(from.min(to)..to).unwrap_or_default()
+}
+
+/// The little-endian value at `at`, or 0 past the end, which callers have
+/// checked for.
 fn u16_at(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+    bytes
+        .get(at..at + 2)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u16::from_le_bytes)
 }
 
+/// [`u16_at`], for 32 bits.
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    bytes
+        .get(at..at + 4)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u32::from_le_bytes)
 }
 
+/// Writes `value` at `at`, if it fits.
 fn put_u16(bytes: &mut [u8], at: usize, value: u16) {
-    bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    if let Some(field) = bytes.get_mut(at..at + 2) {
+        field.copy_from_slice(&value.to_le_bytes());
+    }
 }
 
+/// [`put_u16`], for 32 bits.
 fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
-    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    if let Some(field) = bytes.get_mut(at..at + 4) {
+        field.copy_from_slice(&value.to_le_bytes());
+    }
 }
 
 /// A length that fits 32 bits: a dataset's, or a small count.

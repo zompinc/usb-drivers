@@ -1,0 +1,14 @@
+[package]
+name = "usb-mtp"
+description = "The responder side of MTP: a host browses, reads, deletes and copies in a device's files, over any controller's bulk endpoints"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license.workspace = true
+publish = false
+
+[dependencies]
+usb-function = { workspace = true }
+
+[lints]
+workspace = true

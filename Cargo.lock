@@ -49,6 +49,13 @@ name = "usb-function"
 version = "0.1.1"
 
 [[package]]
+name = "usb-mtp"
+version = "0.1.0"
+dependencies = [
+ "usb-function",
+]
+
+[[package]]
 name = "xhci-host"
 version = "0.1.0"
 dependencies = [

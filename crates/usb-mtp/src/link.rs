@@ -1,20 +1,21 @@
 //! The MTP interface on USB: its descriptors, its class requests, and
-//! [`Link`], which carries [`crate::mtp`]'s containers over the bulk
-//! endpoints.
+//! [`Link`], which carries the crate's containers over the bulk endpoints
+//! of any controller with usb-function's [`Endpoints`].
 //!
 //! The interface is vendor specific (0xFF, 0xFF, 0) and named `MTP`, as
 //! Android phones' own MTP interfaces are, rather than PTP's still-image
 //! class (6, 1, 1): Android's file browser takes either, but camera apps
 //! register for the still-image class and Android would offer them. Windows
 //! binds its MTP driver through the compatible ID `MTP` in the Microsoft OS
-//! 2.0 descriptors ([`super::hand_back::descriptor_set_with_mtp`]).
+//! 2.0 descriptors, which the device that carries the interface provides.
 
-use dwc3_device::usb_function::{
-    EndpointInfo, Reply, Setup, TransferKind,
+use usb_function::{
+    EndpointInfo, Endpoints, Reply, Setup, TransferKind,
+    endpoints::done,
     setup::{ENDPOINT, INTERFACE, RECIPIENT_INTERFACE, TYPE_CLASS},
 };
 
-use crate::mtp::{self, Identity, Phase, Responder, Store};
+use crate::{self as mtp, Identity, Phase, Responder, Store, part, part_mut};
 
 /// Commands from the host.
 pub const BULK_OUT: u8 = 0x03;
@@ -151,52 +152,14 @@ pub fn class(setup: &Setup, interface: u8) -> Option<(Reply<'static>, Request)> 
     Some(match (setup.request, setup.is_in()) {
         (GET_DEVICE_STATUS, true) => {
             let n = STATUS_OK.len().min(usize::from(setup.length));
-            (Reply::In(&STATUS_OK[..n]), Request::None)
+            (Reply::In(part(&STATUS_OK, 0, n)), Request::None)
         }
         (CANCEL, false) if setup.length == 6 => (Reply::Out(6), Request::Cancel),
-        (DEVICE_RESET, false) if setup.length == 0 => (
-            Reply::Ack(dwc3_device::usb_function::Effect::None),
-            Request::Reset,
-        ),
+        (DEVICE_RESET, false) if setup.length == 0 => {
+            (Reply::Ack(usb_function::Effect::None), Request::Reset)
+        }
         _ => (Reply::Stall, Request::None),
     })
-}
-
-/// The bulk endpoints, as [`Link`] uses them: a controller, or a test's
-/// stand-in.
-pub trait Bulk {
-    /// Takes what the OUT endpoint `address` has received: how many bytes.
-    fn read(&mut self, address: u8, bytes: &mut [u8]) -> usize;
-    /// Queues `bytes` on the IN endpoint `address`: how many were taken.
-    fn write(&mut self, address: u8, bytes: &[u8]) -> usize;
-    /// How many bytes wait to go on the IN endpoint `address`.
-    fn pending(&self, address: u8) -> usize;
-    /// Whether the next write to the IN endpoint `address` ends with an
-    /// empty packet when it is a whole number of packets.
-    fn end_with_empty_packet(&mut self, address: u8, on: bool);
-}
-
-impl<R, D, C> Bulk for dwc3_device::Controller<R, D, C>
-where
-    R: dwc3_device::Registers,
-    D: dwc3_device::Dma,
-    C: dwc3_device::Clock,
-{
-    fn read(&mut self, address: u8, bytes: &mut [u8]) -> usize {
-        Self::read(self, address, bytes).unwrap_or(0)
-    }
-
-    fn write(&mut self, address: u8, bytes: &[u8]) -> usize {
-        Self::write(self, address, bytes).unwrap_or(0)
-    }
-
-    fn pending(&self, address: u8) -> usize {
-        Self::pending(self, address)
-    }
-
-    fn end_with_empty_packet(&mut self, address: u8, on: bool) {
-        Self::set_zero_length_packets(self, address, on);
-    }
 }
 
 /// The most a write to the bulk IN endpoint takes: the controller's
@@ -318,7 +281,7 @@ impl Link {
     }
 
     /// Sends the oldest event when the interrupt endpoint is free.
-    fn send_event<B: Bulk>(&mut self, bulk: &mut B) {
+    fn send_event<E: Endpoints>(&mut self, bulk: &mut E) {
         let Some((code, handle)) = self.events[0] else {
             return;
         };
@@ -327,15 +290,21 @@ impl Link {
             return;
         }
         let event = self.responder.event(code, handle);
-        if bulk.write(EVENTS_IN, &event) == event.len() {
+        if done(bulk.write(EVENTS_IN, &event)) == event.len() {
             self.pop_event();
         }
     }
 
     /// Moves things along: sends an event, takes a command when one has
     /// arrived, runs it when the storage is ready, and sends its answer a
-    /// piece at a time.
-    pub fn poll<B: Bulk, S: Store>(&mut self, bulk: &mut B, identity: &Identity, store: &mut S) {
+    /// piece at a time. A failure the controller reports keeps what moved
+    /// (usb-function's `done`), and the next poll tries again.
+    pub fn poll<E: Endpoints, S: Store>(
+        &mut self,
+        bulk: &mut E,
+        identity: &Identity,
+        store: &mut S,
+    ) {
         self.send_event(bulk);
         if self.abandoned && store.ready() {
             self.abandoned = false;
@@ -347,7 +316,7 @@ impl Link {
                 self.sending =
                     match self
                         .responder
-                        .command(&self.command[..length], identity, store)
+                        .command(part(&self.command, 0, length), identity, store)
                     {
                         None => Sending::Idle,
                         Some(Phase::ToHost) => Sending::Data,
@@ -358,9 +327,9 @@ impl Link {
             Sending::Receiving if store.ready() => self.receive_piece(bulk, store),
             Sending::Data if bulk.pending(BULK_IN) == 0 => self.send_piece(bulk, store),
             Sending::Response if bulk.pending(BULK_IN) == 0 => {
-                bulk.end_with_empty_packet(BULK_IN, true);
+                bulk.set_zero_length_packets(BULK_IN, true);
                 let response = self.responder.response();
-                if bulk.write(BULK_IN, response) == response.len() {
+                if done(bulk.write(BULK_IN, response)) == response.len() {
                     self.sending = Sending::Idle;
                 }
             }
@@ -370,7 +339,7 @@ impl Link {
 
     /// Writes the data's next piece, reading it first when the last is
     /// out and the storage is ready.
-    fn send_piece<B: Bulk, S: Store>(&mut self, bulk: &mut B, store: &mut S) {
+    fn send_piece<E: Endpoints, S: Store>(&mut self, bulk: &mut E, store: &mut S) {
         if self.piece_sent == self.piece_len {
             if self.responder.data_left() == 0 {
                 self.sending = Sending::Response;
@@ -383,8 +352,9 @@ impl Link {
             self.piece_sent = 0;
         }
         let last = self.responder.data_left() == 0;
-        bulk.end_with_empty_packet(BULK_IN, last);
-        self.piece_sent += bulk.write(BULK_IN, &self.piece[self.piece_sent..self.piece_len]);
+        bulk.set_zero_length_packets(BULK_IN, last);
+        self.piece_sent +=
+            done(bulk.write(BULK_IN, part(&self.piece, self.piece_sent, self.piece_len)));
         if last && self.piece_sent == self.piece_len {
             self.sending = Sending::Response;
         }
@@ -392,18 +362,18 @@ impl Link {
 
     /// Reads the host's next piece of data, no further than its container
     /// goes, and hands it to the responder.
-    fn receive_piece<B: Bulk, S: Store>(&mut self, bulk: &mut B, store: &mut S) {
+    fn receive_piece<E: Endpoints, S: Store>(&mut self, bulk: &mut E, store: &mut S) {
         let wanted = (self.responder.data_wanted() as usize).min(PIECE);
-        let n = bulk.read(BULK_OUT, &mut self.piece[..wanted]);
-        self.responder.receive(store, &self.piece[..n]);
+        let n = done(bulk.read(BULK_OUT, part_mut(&mut self.piece, 0, wanted)));
+        let _ = self.responder.receive(store, part(&self.piece, 0, n));
         if self.responder.data_wanted() == 0 {
             self.sending = Sending::Response;
         }
     }
 
-    fn receive<B: Bulk>(&mut self, bulk: &mut B) {
-        let room = &mut self.command[self.received..];
-        self.received += bulk.read(BULK_OUT, room);
+    fn receive<E: Endpoints>(&mut self, bulk: &mut E) {
+        let room = part_mut(&mut self.command, self.received, mtp::RESPONSE_BYTES);
+        self.received += done(bulk.read(BULK_OUT, room));
         if self.received < 4 {
             return;
         }
