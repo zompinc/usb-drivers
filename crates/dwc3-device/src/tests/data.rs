@@ -5,6 +5,7 @@ use std::vec::Vec;
 
 use usb_function::Endpoints;
 use usb_function::acm::{DATA_IN, DATA_OUT, NOTIFY_IN, serial_state};
+use usb_function::endpoints::done;
 
 use super::rig::Rig;
 use crate::layout::ENDPOINT_BYTES;
@@ -32,8 +33,8 @@ fn counting(length: usize) -> Vec<u8> {
 /// A class's side of a serial port, on any controller: says hello and
 /// takes what came back.
 fn hello<E: Endpoints>(endpoints: &mut E, reply: &mut [u8]) -> Result<(usize, usize), E::Error> {
-    let sent = endpoints.write(DATA_IN, b"hello\n")?;
-    let got = endpoints.read(DATA_OUT, reply)?;
+    let sent = endpoints.write(DATA_IN, b"hello\n").map_err(|f| f.error)?;
+    let got = endpoints.read(DATA_OUT, reply).map_err(|f| f.error)?;
     Ok((sent, got))
 }
 
@@ -338,24 +339,24 @@ fn discard_drops_what_waits() {
     rig.assert_clean();
 }
 
-/// A class's loop, as usb-mtp's was: writes until all of `bytes` is taken,
-/// counting a failure as nothing taken, three tries at most.
+/// A class's loop: writes until all of `bytes` is taken, carrying on past
+/// a failure with what it took, three tries at most.
 fn send_all<E: Endpoints>(endpoints: &mut E, bytes: &[u8]) {
     let mut sent = 0;
     for _ in 0..3 {
         if sent == bytes.len() {
             break;
         }
-        sent += endpoints.write(DATA_IN, &bytes[sent..]).unwrap_or(0);
+        sent += done(endpoints.write(DATA_IN, &bytes[sent..]));
     }
 }
 
-/// [`send_all`]'s reading half: what came, failures counted as nothing.
+/// [`send_all`]'s reading half: what came, failures or not.
 fn receive_all<E: Endpoints>(endpoints: &mut E) -> Vec<u8> {
     let mut got = Vec::new();
     let mut buffer = [0; 64];
     for _ in 0..3 {
-        let n = endpoints.read(DATA_OUT, &mut buffer).unwrap_or(0);
+        let n = done(endpoints.read(DATA_OUT, &mut buffer));
         got.extend_from_slice(&buffer[..n]);
     }
     got

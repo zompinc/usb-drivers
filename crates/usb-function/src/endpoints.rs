@@ -24,12 +24,34 @@
 //! - [`Endpoints::read`] is a byte stream: packet and transfer boundaries
 //!   are not kept, and what does not fit `bytes` waits for the next read.
 //! - Isochronous packets keep their boundaries: one per interval.
+//!
+//! # Failures
+//!
+//! A controller can fail after data has moved: a write's bytes queued, a
+//! read's bytes taken, when it then fails to start the next transfer. The
+//! error then carries what moved ([`Failed::done`]), which stays moved: a
+//! class that counted it as nothing would send the bytes again or lose
+//! them. [`done`] takes the count either way.
+
+/// A failure the controller reported after `done` had moved.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Failed<T, E> {
+    /// What moved before the failure, as the call would have returned it.
+    pub done: T,
+    /// What failed.
+    pub error: E,
+}
+
+/// What moved, whether or not the controller then failed: for a class that
+/// carries on and lets the next call try again.
+pub fn done<T, E>(result: Result<T, Failed<T, E>>) -> T {
+    result.unwrap_or_else(|failed| failed.done)
+}
 
 /// The data side of a controller's endpoints, by endpoint address (bit 7
 /// set for IN).
 pub trait Endpoints {
-    /// A failure the controller reports. Whatever a write took stays
-    /// queued.
+    /// A failure the controller reports.
     type Error;
 
     /// Queue `bytes` on the bulk or interrupt IN endpoint `address`: how
@@ -39,8 +61,8 @@ pub trait Endpoints {
     ///
     /// # Errors
     ///
-    /// The controller failed to start the transfer.
-    fn write(&mut self, address: u8, bytes: &[u8]) -> Result<usize, Self::Error>;
+    /// The controller failed to start the transfer, with what it took.
+    fn write(&mut self, address: u8, bytes: &[u8]) -> Result<usize, Failed<usize, Self::Error>>;
 
     /// Take what the bulk or interrupt OUT endpoint `address` has received
     /// into `bytes`: how many, 0 if nothing waits. A byte stream: what does
@@ -48,8 +70,9 @@ pub trait Endpoints {
     ///
     /// # Errors
     ///
-    /// The controller failed to start the next transfer.
-    fn read(&mut self, address: u8, bytes: &mut [u8]) -> Result<usize, Self::Error>;
+    /// The controller failed to start the next transfer, with what was
+    /// taken.
+    fn read(&mut self, address: u8, bytes: &mut [u8]) -> Result<usize, Failed<usize, Self::Error>>;
 
     /// How many bytes wait to go on the IN endpoint `address`.
     fn pending(&self, address: u8) -> usize;
@@ -67,8 +90,8 @@ pub trait Endpoints {
     ///
     /// # Errors
     ///
-    /// The controller failed to start the transfer.
-    fn iso_write(&mut self, address: u8, packet: &[u8]) -> Result<bool, Self::Error>;
+    /// The controller failed to start the transfer, with what it took.
+    fn iso_write(&mut self, address: u8, packet: &[u8]) -> Result<bool, Failed<bool, Self::Error>>;
 
     /// How many packets [`Endpoints::iso_write`] would take now on the
     /// isochronous IN endpoint `address`.
@@ -81,6 +104,11 @@ pub trait Endpoints {
     ///
     /// # Errors
     ///
-    /// The controller failed to start the next transfer.
-    fn iso_read(&mut self, address: u8, bytes: &mut [u8]) -> Result<Option<usize>, Self::Error>;
+    /// The controller failed to start the next transfer, with what was
+    /// taken.
+    fn iso_read(
+        &mut self,
+        address: u8,
+        bytes: &mut [u8],
+    ) -> Result<Option<usize>, Failed<Option<usize>, Self::Error>>;
 }

@@ -235,13 +235,19 @@ fn stream<E: Endpoints>(
     got: &mut Vec<Vec<u8>>,
 ) -> Result<(), E::Error> {
     while endpoints.iso_space(MICROPHONE) > 0 {
-        if !endpoints.iso_write(MICROPHONE, &packet(*next, 96))? {
+        if !endpoints
+            .iso_write(MICROPHONE, &packet(*next, 96))
+            .map_err(|f| f.error)?
+        {
             break;
         }
         *next += 1;
     }
     let mut bytes = [0; PACKET as usize];
-    while let Some(length) = endpoints.iso_read(SPEAKER, &mut bytes)? {
+    while let Some(length) = endpoints
+        .iso_read(SPEAKER, &mut bytes)
+        .map_err(|f| f.error)?
+    {
         got.push(bytes[..length].to_vec());
     }
     Ok(())

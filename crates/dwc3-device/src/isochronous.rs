@@ -46,7 +46,7 @@
 //! the packets in order, a missed interval as an empty one; a group goes
 //! back once its four are read.
 
-use usb_function::{EndpointInfo, Speed, TransferKind};
+use usb_function::{EndpointInfo, Failed, Speed, TransferKind};
 
 use crate::controller::{Controller, Notice};
 use crate::endpoint::{Endpoint, physical};
@@ -203,8 +203,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     ///
     /// # Errors
     ///
-    /// A Start or Update Transfer that failed; the packet stays queued.
-    pub fn iso_write(&mut self, address: u8, packet: &[u8]) -> Result<bool, Error> {
+    /// A Start or Update Transfer that failed, with `done` true: the
+    /// packet stays queued.
+    pub fn iso_write(&mut self, address: u8, packet: &[u8]) -> Result<bool, Failed<bool, Error>> {
         let Some((slot, mut endpoint, info)) = self.iso_slot(address, true) else {
             return Ok(false);
         };
@@ -221,7 +222,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             ring.set_group(group, Group::Ready);
         }
         self.set_endpoint(slot, endpoint);
-        self.iso_kick(slot)?;
+        self.iso_kick(slot)
+            .map_err(|error| Failed { done: true, error })?;
         Ok(true)
     }
 
@@ -253,8 +255,12 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     ///
     /// # Errors
     ///
-    /// A Start or Update Transfer that failed.
-    pub fn iso_read(&mut self, address: u8, bytes: &mut [u8]) -> Result<Option<usize>, Error> {
+    /// A Start or Update Transfer that failed, with the packet's length.
+    pub fn iso_read(
+        &mut self,
+        address: u8,
+        bytes: &mut [u8],
+    ) -> Result<Option<usize>, Failed<Option<usize>, Error>> {
         let Some((slot, mut endpoint, _)) = self.iso_slot(address, false) else {
             return Ok(None);
         };
@@ -272,7 +278,10 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             ring.set_group(group, Group::Free);
         }
         self.set_endpoint(slot, endpoint);
-        self.iso_kick(slot)?;
+        self.iso_kick(slot).map_err(|error| Failed {
+            done: Some(length),
+            error,
+        })?;
         Ok(Some(length))
     }
 

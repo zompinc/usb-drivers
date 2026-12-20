@@ -32,7 +32,7 @@
 //! the next packet is asked for; until then the host's packets are
 //! refused with NAK, which is the flow control.
 
-use usb_function::{EndpointInfo, Function, TransferKind};
+use usb_function::{EndpointInfo, Failed, Function, TransferKind};
 
 use crate::controller::{Controller, Notice};
 use crate::isochronous::{Ring, Run};
@@ -158,8 +158,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     ///
     /// # Errors
     ///
-    /// A Start Transfer that failed; the bytes taken stay queued.
-    pub fn write(&mut self, address: u8, bytes: &[u8]) -> Result<usize, Error> {
+    /// A Start Transfer that failed, with how many were taken: they stay
+    /// queued.
+    pub fn write(&mut self, address: u8, bytes: &[u8]) -> Result<usize, Failed<usize, Error>> {
         let Some(slot) = self.slot(address) else {
             return Ok(0);
         };
@@ -194,7 +195,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         self.memory.write_bytes(buffer, tail);
         endpoint.fill += taken;
         self.set_endpoint(slot, endpoint);
-        self.kick(slot)?;
+        self.kick(slot)
+            .map_err(|error| Failed { done: taken, error })?;
         Ok(taken)
     }
 
@@ -203,8 +205,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     ///
     /// # Errors
     ///
-    /// A Start Transfer for the next packet that failed.
-    pub fn read(&mut self, address: u8, bytes: &mut [u8]) -> Result<usize, Error> {
+    /// A Start Transfer for the next packet that failed, with how many
+    /// bytes were taken.
+    pub fn read(&mut self, address: u8, bytes: &mut [u8]) -> Result<usize, Failed<usize, Error>> {
         let Some(slot) = self.slot(address) else {
             return Ok(0);
         };
@@ -215,7 +218,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             .read_bytes(endpoint_buffer(slot) + endpoint.taken, bytes);
         endpoint.taken += count;
         self.set_endpoint(slot, endpoint);
-        self.kick(slot)?;
+        self.kick(slot)
+            .map_err(|error| Failed { done: count, error })?;
         Ok(count)
     }
 
