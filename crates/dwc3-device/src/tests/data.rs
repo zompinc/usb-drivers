@@ -337,3 +337,43 @@ fn discard_drops_what_waits() {
     assert!(reads(&rig, IN).is_empty(), "nothing sent");
     rig.assert_clean();
 }
+
+/// A class's loop, as usb-mtp's was: writes until all of `bytes` is taken,
+/// counting a failure as nothing taken, three tries at most.
+fn send_all<E: Endpoints>(endpoints: &mut E, bytes: &[u8]) {
+    let mut sent = 0;
+    for _ in 0..3 {
+        if sent == bytes.len() {
+            break;
+        }
+        sent += endpoints.write(DATA_IN, &bytes[sent..]).unwrap_or(0);
+    }
+}
+
+/// [`send_all`]'s reading half: what came, failures counted as nothing.
+fn receive_all<E: Endpoints>(endpoints: &mut E) -> Vec<u8> {
+    let mut got = Vec::new();
+    let mut buffer = [0; 64];
+    for _ in 0..3 {
+        let n = endpoints.read(DATA_OUT, &mut buffer).unwrap_or(0);
+        got.extend_from_slice(&buffer[..n]);
+    }
+    got
+}
+
+#[test]
+fn a_write_whose_transfer_fails_to_start_is_not_queued_again() {
+    let mut rig = enumerated(true);
+    rig.model.borrow_mut().wedged_command = true;
+    send_all(&mut rig.controller, b"hello\n");
+    assert_eq!(rig.controller.pending(DATA_IN), 6, "queued once");
+}
+
+#[test]
+fn a_read_whose_next_transfer_fails_to_start_keeps_its_bytes() {
+    let mut rig = enumerated(true);
+    rig.model.borrow_mut().host_write(OUT, b"ls -l\n", 512);
+    rig.pump();
+    rig.model.borrow_mut().wedged_command = true;
+    assert_eq!(receive_all(&mut rig.controller), b"ls -l\n", "none lost");
+}
