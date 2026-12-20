@@ -1,13 +1,21 @@
 #![expect(clippy::cast_possible_truncation, reason = "test sizes, all small")]
+#![expect(
+    clippy::panic_in_result_fn,
+    clippy::unreachable,
+    reason = "the fakes assert how the code under test calls them"
+)]
 
 extern crate std;
 
 use std::{collections::VecDeque, vec::Vec};
 
-use dwc3_device::usb_function::setup::{DIRECTION_IN, RECIPIENT_DEVICE};
+use usb_function::{
+    Failed,
+    setup::{DIRECTION_IN, RECIPIENT_DEVICE},
+};
 
 use super::*;
-use crate::mtp::{Failure, Object, op, response};
+use crate::{Failure, Object, op, response};
 
 /// One file, handle 1, of `len` bytes, readable while `ready`.
 struct Card {
@@ -94,45 +102,64 @@ struct Host {
     events: Vec<Vec<u8>>,
 }
 
-impl Bulk for Host {
-    fn read(&mut self, address: u8, bytes: &mut [u8]) -> usize {
+impl Endpoints for Host {
+    type Error = core::convert::Infallible;
+
+    fn read(&mut self, address: u8, bytes: &mut [u8]) -> Result<usize, Failed<usize, Self::Error>> {
         assert_eq!(address, BULK_OUT);
         // A stream, as the controller's buffer is: what does not fit
         // waits for the next read.
         let Some(mut packet) = self.out.pop_front() else {
-            return 0;
+            return Ok(0);
         };
         let n = packet.len().min(bytes.len());
         bytes[..n].copy_from_slice(&packet[..n]);
         if n < packet.len() {
             self.out.push_front(packet.split_off(n));
         }
-        n
+        Ok(n)
     }
 
-    fn write(&mut self, address: u8, bytes: &[u8]) -> usize {
+    fn write(&mut self, address: u8, bytes: &[u8]) -> Result<usize, Failed<usize, Self::Error>> {
         if address == EVENTS_IN {
             assert!(bytes.len() <= usize::from(EVENT_PACKET), "one packet");
             if self.event.is_some() {
-                return 0;
+                return Ok(0);
             }
             self.event = Some(bytes.to_vec());
-            return bytes.len();
+            return Ok(bytes.len());
         }
         assert_eq!(address, BULK_IN);
         assert!(self.queued.is_none(), "one transfer at a time");
         assert!(bytes.len() <= PIECE, "the controller's buffer");
         self.queued = Some((bytes.to_vec(), self.empty_packet));
-        bytes.len()
+        Ok(bytes.len())
     }
 
     fn pending(&self, _: u8) -> usize {
         self.queued.as_ref().map_or(0, |q| q.0.len())
     }
 
-    fn end_with_empty_packet(&mut self, address: u8, on: bool) {
+    fn set_zero_length_packets(&mut self, address: u8, on: bool) {
         assert_eq!(address, BULK_IN);
         self.empty_packet = on;
+    }
+
+    // MTP has no isochronous endpoints.
+    fn iso_write(&mut self, _: u8, _: &[u8]) -> Result<bool, Failed<bool, Self::Error>> {
+        unreachable!("no isochronous endpoints")
+    }
+
+    fn iso_space(&self, _: u8) -> usize {
+        unreachable!("no isochronous endpoints")
+    }
+
+    fn iso_read(
+        &mut self,
+        _: u8,
+        _: &mut [u8],
+    ) -> Result<Option<usize>, Failed<Option<usize>, Self::Error>> {
+        unreachable!("no isochronous endpoints")
     }
 }
 
@@ -515,7 +542,7 @@ fn a_file_waits_for_the_storage() {
         link.poll(&mut host, &IDENTITY, &mut inbox);
     }
     assert_eq!(host.out.len(), waiting);
-    host.out.pop_front();
+    let _ = host.out.pop_front();
     inbox.not_ready = false;
     for _ in 0..20 {
         link.poll(&mut host, &IDENTITY, &mut inbox);

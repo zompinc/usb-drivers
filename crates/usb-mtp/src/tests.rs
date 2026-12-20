@@ -1,4 +1,8 @@
 #![expect(clippy::cast_possible_truncation, reason = "test sizes, all small")]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "the fakes assert how the code under test calls them"
+)]
 
 extern crate std;
 
@@ -97,7 +101,7 @@ impl Store for Card {
     }
 
     fn delete(&mut self, handle: u32) -> Result<(), Failure> {
-        self.found(handle)?;
+        let _ = self.found(handle)?;
         if self.busy {
             return Err(Failure::Busy);
         }
@@ -270,7 +274,7 @@ fn a_session_must_be_open() {
 #[test]
 fn one_storage_with_its_space() {
     let mut r = Responder::new();
-    ask(&mut r, op::OPEN_SESSION, 0, &[1]);
+    let _ = ask(&mut r, op::OPEN_SESSION, 0, &[1]);
     let (data, code, _) = ask(&mut r, op::GET_STORAGE_IDS, 1, &[]);
     assert_eq!(code, response::OK);
     let d = data.unwrap();
@@ -294,7 +298,7 @@ fn one_storage_with_its_space() {
 #[test]
 fn an_empty_storage_lists_nothing() {
     let mut r = Responder::new();
-    ask(&mut r, op::OPEN_SESSION, 0, &[1]);
+    let _ = ask(&mut r, op::OPEN_SESSION, 0, &[1]);
     let (_, code, params) = ask(&mut r, op::GET_NUM_OBJECTS, 1, &[ALL, 0, 0]);
     assert_eq!((code, params), (response::OK, vec![0]));
     let (data, code, _) = ask(&mut r, op::GET_OBJECT_HANDLES, 2, &[STORAGE_ID, 0, ALL]);
@@ -305,7 +309,7 @@ fn an_empty_storage_lists_nothing() {
 #[test]
 fn other_operations_are_not_supported() {
     let mut r = Responder::new();
-    ask(&mut r, op::OPEN_SESSION, 0, &[1]);
+    let _ = ask(&mut r, op::OPEN_SESSION, 0, &[1]);
     // GetObjectPropsSupported, which Windows asks.
     let (data, code, _) = ask(&mut r, 0x9801, 1, &[0x3000]);
     assert_eq!((data, code), (None, response::OPERATION_NOT_SUPPORTED));
@@ -325,7 +329,7 @@ fn what_is_not_a_command_is_ignored() {
 
 fn opened() -> Responder {
     let mut r = Responder::new();
-    ask(&mut r, op::OPEN_SESSION, 0, &[1]);
+    let _ = ask(&mut r, op::OPEN_SESSION, 0, &[1]);
     r
 }
 
@@ -504,7 +508,7 @@ fn files_wait_for_the_call_to_end() {
 #[test]
 fn an_event_names_its_object() {
     let mut r = opened();
-    ask(&mut r, op::GET_STORAGE_IDS, 7, &[]);
+    let _ = ask(&mut r, op::GET_STORAGE_IDS, 7, &[]);
     let e = r.event(event::OBJECT_ADDED, 3);
     assert_eq!(u32_at(&e, 0), 16);
     assert_eq!(u16_at(&e, 4), EVENT);
@@ -625,8 +629,8 @@ fn send_object_needs_its_info_first() {
     assert_eq!(code, response::NO_VALID_OBJECT_INFO);
     // Once: a second Send Object has no info either.
     let i = info("A.BIN", 100, UNDEFINED);
-    send_card(&mut r, &mut card, op::SEND_OBJECT_INFO, 3, &[0, 0], &i, 64);
-    send_card(&mut r, &mut card, op::SEND_OBJECT, 4, &[], &bytes, 64);
+    let _ = send_card(&mut r, &mut card, op::SEND_OBJECT_INFO, 3, &[0, 0], &i, 64);
+    let _ = send_card(&mut r, &mut card, op::SEND_OBJECT, 4, &[], &bytes, 64);
     let (code, _) = send_card(&mut r, &mut card, op::SEND_OBJECT, 5, &[], &bytes, 64);
     assert_eq!(code, response::NO_VALID_OBJECT_INFO);
     assert_eq!(card.files.len(), 1);
@@ -676,7 +680,7 @@ fn a_file_cut_short_keeps_what_came() {
     let mut r = opened();
     let mut card = Card::default();
     let i = info("A.BIN", 1000, UNDEFINED);
-    send_card(&mut r, &mut card, op::SEND_OBJECT_INFO, 2, &[0, 0], &i, 100);
+    let _ = send_card(&mut r, &mut card, op::SEND_OBJECT_INFO, 2, &[0, 0], &i, 100);
     let bytes = content(600);
     let (code, _) = send_card(&mut r, &mut card, op::SEND_OBJECT, 3, &[], &bytes, 100);
     assert_eq!(code, response::INCOMPLETE_TRANSFER);
@@ -689,8 +693,8 @@ fn a_file_the_host_abandons_is_ended() {
     let mut r = opened();
     let mut card = Card::default();
     let i = info("A.BIN", 1000, UNDEFINED);
-    send_card(&mut r, &mut card, op::SEND_OBJECT_INFO, 2, &[0, 0], &i, 100);
-    r.command(&command(op::SEND_OBJECT, 3, &[]), &IDENTITY, &mut card);
+    let _ = send_card(&mut r, &mut card, op::SEND_OBJECT_INFO, 2, &[0, 0], &i, 100);
+    let _ = r.command(&command(op::SEND_OBJECT, 3, &[]), &IDENTITY, &mut card);
     let mut c = Vec::new();
     c.extend_from_slice(&1012u32.to_le_bytes());
     c.extend_from_slice(&DATA.to_le_bytes());
@@ -710,7 +714,7 @@ fn a_file_announced_before_a_reset_is_ended() {
     let mut r = opened();
     let mut card = Card::default();
     let i = info("A.BIN", 1000, UNDEFINED);
-    send_card(&mut r, &mut card, op::SEND_OBJECT_INFO, 2, &[0, 0], &i, 100);
+    let _ = send_card(&mut r, &mut card, op::SEND_OBJECT_INFO, 2, &[0, 0], &i, 100);
     r.reset();
     r.abandon(&mut card);
     assert_eq!(card.finished, [1]);
@@ -743,7 +747,7 @@ fn a_store_that_takes_no_files_refuses_them() {
         }
     }
     let mut r = opened();
-    r.command(
+    let _ = r.command(
         &command(op::SEND_OBJECT_INFO, 2, &[0, 0]),
         &IDENTITY,
         &mut ReadOnly,
@@ -755,6 +759,6 @@ fn a_store_that_takes_no_files_refuses_them() {
     c.extend_from_slice(&op::SEND_OBJECT_INFO.to_le_bytes());
     c.extend_from_slice(&2u32.to_le_bytes());
     c.extend_from_slice(&i);
-    r.receive(&mut ReadOnly, &c);
+    let _ = r.receive(&mut ReadOnly, &c);
     assert_eq!(u16_at(r.response(), 6), response::ACCESS_DENIED);
 }
