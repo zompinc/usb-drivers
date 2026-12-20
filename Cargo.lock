@@ -45,6 +45,13 @@ name = "ferrix-usbif"
 version = "0.1.0"
 
 [[package]]
+name = "usb-audio"
+version = "0.1.0"
+dependencies = [
+ "usb-function",
+]
+
+[[package]]
 name = "usb-function"
 version = "0.1.1"
 
