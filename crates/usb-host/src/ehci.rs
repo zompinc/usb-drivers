@@ -589,6 +589,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                 token & TOKEN_HALTED != 0 || last & TOKEN_ACTIVE == 0
             })
         };
+        // What the qTDs and the buffer say is read after the tokens that
+        // say they are done.
+        self.memory.barrier();
         let command = self.read(USBCMD);
         self.write(USBCMD, command & !CMD_ASYNC);
         let stopped = self.wait_register(USBSTS, STS_ASYNC, 0, REGISTER_PATIENCE);
@@ -808,6 +811,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         if qtd_token & TOKEN_ACTIVE != 0 {
             return None;
         }
+        // The buffer, after the token that says it is filled.
+        self.memory.barrier();
         if token_error(qtd_token).is_some() {
             self.recover(pipe, state);
             return None;

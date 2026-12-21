@@ -672,6 +672,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                 head & ED_HALTED != 0 || head & ED_POINTER == tail
             })
         };
+        // What the TDs and the buffer say is read after the head that says
+        // they are done.
+        self.memory.barrier();
         if finished {
             return Ok(());
         }
@@ -895,6 +898,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let oldest = pipe_td(pipe, state.oldest);
         let retired = state.queued > 0 && self.address(oldest).ok()? != head & ED_POINTER;
         let packet = if retired {
+            // The TD and its buffer, after the head that moved past them.
+            self.memory.barrier();
             let code = condition(self.memory.read32(oldest + TD_CONTROL));
             let len = state
                 .length

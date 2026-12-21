@@ -156,8 +156,11 @@ pub trait Dma {
     fn wide_address(&self, offset: usize) -> Option<u64> {
         self.device_address(offset).map(u64::from)
     }
-    /// Make every write before this visible to the controller before any
-    /// write after it, to memory or to a register.
+    /// Order the accesses on either side of this. Every write before it
+    /// reaches the controller before any write after it, to memory or to a
+    /// register; and no read after it sees memory older than a read before
+    /// it did, so what a status word says is done is read whole. ARM's
+    /// `dsb sy` does both.
     fn barrier(&self);
 }
 
