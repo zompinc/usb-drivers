@@ -269,7 +269,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         };
         if inward {
             for _ in 0..iso.queue {
-                self.queue_iso(&mut iso, None);
+                let _ = self.queue_iso(&mut iso, None);
             }
             self.ring_doorbell(target.slot, dci);
         }
@@ -280,15 +280,15 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     }
 
     /// Put one Isoch TRB on the ring: an IN request for a whole packet, or
-    /// `packet` OUT.
-    fn queue_iso(&mut self, iso: &mut Iso, packet: Option<&[u8]>) {
+    /// `packet` OUT. Whether it went on.
+    fn queue_iso(&mut self, iso: &mut Iso, packet: Option<&[u8]>) -> bool {
         let Some(slot) = iso.used.take() else {
-            return;
+            return false;
         };
         let buffer = iso.buffer(slot);
         let Ok(address) = self.address(buffer) else {
             iso.used.give(slot);
-            return;
+            return false;
         };
         if let Some(entry) = iso.slot_of.get_mut(iso.ring.enqueue) {
             #[expect(
@@ -315,6 +315,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             (TRB_ISOCH << TRB_TYPE_SHIFT) | TRB_IOC | TRB_SIA | extra,
         );
         iso.queued += 1;
+        true
     }
 
     /// The isochronous endpoint on `slot`'s `dci`, if one is open.
@@ -410,7 +411,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             iso.used.give(slot);
         }
         if iso.inward {
-            self.queue_iso(iso, None);
+            let _ = self.queue_iso(iso, None);
         }
     }
 
@@ -421,7 +422,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         if iso.inward || iso.queued >= iso.queue || packet.len() > iso.length {
             return false;
         }
-        self.queue_iso(&mut iso, Some(packet));
+        if !self.queue_iso(&mut iso, Some(packet)) {
+            return false;
+        }
         self.ring_doorbell(iso.target.slot, iso.dci);
         if let Some(entry) = self.isos.get_mut(index) {
             *entry = Some(iso);
