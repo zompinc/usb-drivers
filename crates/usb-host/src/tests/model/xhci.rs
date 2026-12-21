@@ -27,7 +27,7 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
-use super::{Device, Model};
+use super::{Device, IsoTraffic, Model};
 use crate::usb::Speed;
 use crate::{Clock, Dma, MILLISECOND, Registers};
 use std::cell::RefCell;
@@ -79,18 +79,6 @@ struct Ep {
     every: u64,
     /// An isochronous endpoint that ran dry, waiting for its doorbell.
     dry: bool,
-}
-
-/// What an isochronous endpoint of a device moved.
-#[derive(Clone, Debug, Default)]
-pub(in crate::tests) struct IsoTraffic {
-    /// OUT: every packet received, in order.
-    pub(in crate::tests) received: Vec<Vec<u8>>,
-    /// IN: how many packets were sent; packet `n` is `n`, then bytes
-    /// counting from it.
-    pub(in crate::tests) sent: usize,
-    /// Intervals that came with nothing queued.
-    pub(in crate::tests) dry: u32,
 }
 
 #[derive(Clone, Debug)]

@@ -1,12 +1,11 @@
 //! An EHCI controller, as the Enhanced Host Controller Interface
 //! specification 1.0 describes it: its reset, its two schedules, control
-//! transfers on the asynchronous one, and interrupt IN pipes on the periodic
-//! one.
+//! transfers on the asynchronous one, and interrupt IN pipes and
+//! high-speed isochronous endpoints on the periodic one.
 //!
 //! # The memory
 //!
-//! Four pages, [`AREA_BYTES`], that the program and the controller see
-//! alike. Nothing in them crosses a page, so the page-at-a-time addresses a
+//! [`AREA_BYTES`], that the program and the controller see alike. Nothing in them crosses a page, so the page-at-a-time addresses a
 //! pin gives are all the controller needs:
 //!
 //! * page 0: the periodic frame list, 1024 entries, every one pointing at
@@ -16,7 +15,9 @@
 //! * page 1: the control queue head, the anchor, [`MAX_PIPES`] pipe queue
 //!   heads, and the transfer descriptors (qTDs) of all of them;
 //! * page 2: the SETUP packet and the control data buffer;
-//! * page 3: each pipe's two buffers.
+//! * page 3: each pipe's two buffers;
+//! * then the isochronous endpoints' iTDs, and their buffers, a page
+//!   at a time: `isochronous` says how they are used.
 //!
 //! # Control transfers
 //!
@@ -40,12 +41,15 @@
 //! in microframes 2 to 4, the budget EHCI's section 4.12.2 gives a packet of
 //! up to 64 bytes.
 
+mod isochronous;
+
 pub use crate::host::{
-    CONTROL_BYTES, Data, Error, PIPE_BYTES, Packet, RootPort, RootReset, Target,
+    CONTROL_BYTES, Data, Error, ISO_BYTES, PIPE_BYTES, Packet, RootPort, RootReset, Target,
 };
 use crate::host::{Endpoint, Host, Place};
 use crate::usb::{Setup, Speed};
 use crate::{Clock, Dma, MILLISECOND, Parts, Registers, wait_for};
+pub use isochronous::{ISO_FRAMES, ISO_HELD, MAX_ISOS};
 
 // ---------------------------------------------------------------------------
 // Registers
@@ -62,6 +66,8 @@ const HCCPARAMS: u32 = 0x08;
 const USBCMD: u32 = 0x00;
 const USBSTS: u32 = 0x04;
 const USBINTR: u32 = 0x08;
+/// `FRINDEX`: the microframe the controller is in.
+const FRINDEX: u32 = 0x0C;
 const CTRLDSSEGMENT: u32 = 0x10;
 const PERIODICLISTBASE: u32 = 0x14;
 const ASYNCLISTADDR: u32 = 0x18;
@@ -178,7 +184,7 @@ const TOKEN_BYTES_MASK: u32 = 0x7FFF;
 /// A page.
 const PAGE: usize = 4096;
 /// The memory the controller is given.
-pub const AREA_BYTES: usize = 4 * PAGE;
+pub const AREA_BYTES: usize = FIRST_ISO_BUFFER + MAX_ISOS * isochronous::ISO_PAGES * PAGE;
 /// The frame list's entries.
 const FRAMES: usize = 1024;
 /// The frame list.
@@ -197,6 +203,11 @@ const FIRST_PIPE_QTD: usize = CONTROL_QTDS + 3 * QTD_SLOT;
 const SETUP_BUFFER: usize = 2 * PAGE;
 const CONTROL_BUFFER: usize = SETUP_BUFFER + 64;
 const FIRST_PIPE_BUFFER: usize = 3 * PAGE;
+/// iTDs are 92 bytes with the 64-bit words, aligned to 32; each gets 128.
+const ITD_SLOT: usize = 128;
+const FIRST_ITD: usize = 4 * PAGE;
+const FIRST_ISO_BUFFER: usize =
+    FIRST_ITD + (MAX_ISOS * isochronous::ITD_RING * ITD_SLOT).next_multiple_of(PAGE);
 
 const _: () = assert!(
     FIRST_PIPE_QTD + MAX_PIPES * 2 * QTD_SLOT <= 2 * PAGE,
@@ -207,7 +218,7 @@ const _: () = assert!(
     "control buffers fit page 2"
 );
 const _: () = assert!(
-    FIRST_PIPE_BUFFER + MAX_PIPES * 2 * PIPE_BYTES <= AREA_BYTES,
+    FIRST_PIPE_BUFFER + MAX_PIPES * 2 * PIPE_BYTES <= FIRST_ITD,
     "pipe buffers fit page 3"
 );
 
@@ -270,6 +281,10 @@ pub struct Controller<R, D, C> {
     operational: u32,
     ports: u32,
     pipes: [Option<Pipe>; MAX_PIPES],
+    isos: [Option<isochronous::Iso>; MAX_ISOS],
+    /// How many microframes ahead of the controller's an isochronous
+    /// packet goes at the soonest.
+    iso_lead: u32,
 }
 
 impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
@@ -289,6 +304,10 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         } = parts;
         let operational = registers.read32(CAPLENGTH) & 0xFF;
         let parameters = registers.read32(HCSPARAMS);
+        // The isochronous scheduling threshold: microframes the controller
+        // may have read ahead, or (bit 7) a whole frame; and a frame more.
+        let threshold = (registers.read32(HCCPARAMS) >> 4) & 0xF;
+        let ahead = if threshold & 8 != 0 { 8 } else { threshold };
         let mut controller = Controller {
             registers,
             memory,
@@ -296,6 +315,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             operational,
             ports: parameters & PORTS_MASK,
             pipes: [None; MAX_PIPES],
+            isos: [None; MAX_ISOS],
+            iso_lead: ahead + 8,
         };
         match controller.bring_up(parameters & PORT_POWER_CONTROL != 0) {
             Ok(()) => Ok(controller),
@@ -755,7 +776,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     }
 
     /// Acknowledge the controller's interrupt and collect every packet its
-    /// pipes finished, in order, handing each to `receive`.
+    /// pipes finished, in order, handing each to `receive`; and take what
+    /// the isochronous endpoints moved off the controller.
     ///
     /// # Errors
     ///
@@ -776,6 +798,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                     None => break,
                 }
             }
+        }
+        for iso in 0..MAX_ISOS {
+            self.reap(iso);
         }
         Ok(())
     }
@@ -954,6 +979,39 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
 
     fn service(&mut self, receive: impl FnMut(Packet)) -> Result<(), Error> {
         Controller::service(self, receive)
+    }
+
+    fn open_iso(
+        &mut self,
+        target: &Target,
+        endpoint: &Endpoint,
+        inward: bool,
+    ) -> Result<usize, Error> {
+        Controller::open_iso(self, target, endpoint, inward)
+    }
+
+    fn iso_write(&mut self, iso: usize, packet: &[u8]) -> bool {
+        Controller::iso_write(self, iso, packet)
+    }
+
+    fn iso_room(&self, iso: usize) -> usize {
+        Controller::iso_room(self, iso)
+    }
+
+    fn iso_queued(&self, iso: usize) -> usize {
+        Controller::iso_queued(self, iso)
+    }
+
+    fn iso_read(&mut self, iso: usize, bytes: &mut [u8]) -> Option<usize> {
+        Controller::iso_read(self, iso, bytes)
+    }
+
+    fn iso_missed(&self, iso: usize) -> u32 {
+        Controller::iso_missed(self, iso)
+    }
+
+    fn close_iso(&mut self, iso: usize) {
+        Controller::close_iso(self, iso);
     }
 }
 
