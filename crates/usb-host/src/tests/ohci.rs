@@ -267,6 +267,54 @@ fn a_low_speed_keyboard_s_reports_come_through_its_pipe() {
 }
 
 #[test]
+fn a_pipe_that_halts_behind_a_good_packet_goes_on_from_where_it_was() {
+    let model = Ohci::new();
+    let keyboard = {
+        let mut m = model.borrow_mut();
+        let keyboard = m.add(low_speed_keyboard());
+        m.plug_root(0, keyboard);
+        keyboard
+    };
+    let mut hc = start(&model);
+    let target = enumerate(&mut hc, Speed::Low);
+    let endpoint = Endpoint {
+        number: 1,
+        max_packet: 8,
+        interval: 10,
+    };
+    let pipe = Host::open_pipe(&mut hc, &target, &endpoint).expect("a pipe");
+    // A good packet, a control transfer, then a stall, all retired before
+    // the driver looks at the pipe: the stalled TD's link, which the
+    // controller writes over with the done queue's, points at the control
+    // transfer's last TD.
+    model
+        .borrow_mut()
+        .report(keyboard, 1, &[0, 0, 4, 0, 0, 0, 0, 0]);
+    hc.clock().sleep_nanos(MILLISECOND);
+    let _ = hc
+        .control(&target, &Setup::set_configuration(1), Data::None)
+        .expect("configured");
+    model.borrow_mut().stall_next = 1;
+    hc.clock().sleep_nanos(MILLISECOND);
+    let mut got = Vec::new();
+    hc.service(|packet| got.push(packet.bytes[2]))
+        .expect("served");
+    for key in 5..9 {
+        model
+            .borrow_mut()
+            .report(keyboard, 1, &[0, 0, key, 0, 0, 0, 0, 0]);
+    }
+    for _ in 0..10 {
+        hc.clock().sleep_nanos(MILLISECOND);
+        hc.service(|packet| got.push(packet.bytes[2]))
+            .expect("served");
+    }
+    assert_eq!(got, [4, 5, 6, 7, 8]);
+    assert!(!hc.pipe_stopped(pipe));
+    assert!(violations(&model).is_empty(), "{:?}", violations(&model));
+}
+
+#[test]
 fn a_pipe_that_keeps_stalling_is_left_stopped() {
     let model = Ohci::new();
     let keyboard = {

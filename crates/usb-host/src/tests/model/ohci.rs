@@ -116,6 +116,10 @@ pub(in crate::tests) struct Ohci {
     pub(in crate::tests) iso_short: usize,
     /// Control transfers run.
     pub(in crate::tests) transfers: u32,
+    /// Stall this many of the next interrupt TDs found, report or not.
+    pub(in crate::tests) stall_next: u32,
+    /// The ED each TD was last run for.
+    owners: BTreeMap<u32, u32>,
 }
 
 pub(in crate::tests) type Shared = Rc<RefCell<Ohci>>;
@@ -152,6 +156,8 @@ impl Ohci {
             iso: BTreeMap::new(),
             iso_short: 0,
             transfers: 0,
+            stall_next: 0,
+            owners: BTreeMap::new(),
         }))
     }
 
@@ -420,11 +426,20 @@ impl Ohci {
         Some(device)
     }
 
-    /// The head TD of a general ED, if it has one to run: its address.
-    fn head_td(&self, ed: u32) -> Option<u32> {
+    /// The head TD of an ED, if it has one to run: its address. A TD run
+    /// for another ED before is a violation: two queues share it.
+    fn head_td(&mut self, ed: u32) -> Option<u32> {
         let head = self.read32(ed + 8);
         let tail = self.read32(ed + 4) & !0xF;
-        (head & 1 == 0 && head & !0xF != tail).then_some(head & !0xF)
+        let td = (head & 1 == 0 && head & !0xF != tail).then_some(head & !0xF)?;
+        if let Some(owner) = self.owners.insert(td, ed)
+            && owner != ed
+        {
+            self.violation(format!(
+                "TD {td:#x} run for ED {ed:#x}, and for ED {owner:#x} before"
+            ));
+        }
+        Some(td)
     }
 
     /// Retire the TD at `td` with condition code `code` and `left` bytes not
@@ -588,6 +603,11 @@ impl Ohci {
             return;
         };
         let endpoint = ((self.read32(ed) >> 7) & 0xF) as u8;
+        if self.stall_next > 0 {
+            self.stall_next -= 1;
+            self.retire(ed, td, CC_STALL, self.buffer_len(td));
+            return;
+        }
         if self.world.devices[device].stall_interrupts {
             self.retire(ed, td, CC_STALL, self.buffer_len(td));
             return;
