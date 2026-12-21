@@ -990,9 +990,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                     bytes: [0; PIPE_BYTES],
                     len,
                 };
-                for (at, slot) in packet.bytes.iter_mut().enumerate().take(len) {
-                    *slot = self.memory.read8(buffer + at);
-                }
+                self.memory
+                    .read_bytes(buffer, crate::head_mut(&mut packet.bytes, len));
                 self.keep(packet);
                 pipe.halts = 0;
                 self.queue_request(&mut pipe);
@@ -1475,9 +1474,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let slot_id = target.slot;
         let mut slot = self.slot(slot_id)?;
         if let Data::Out(bytes) = &data {
-            for (at, &byte) in bytes.iter().enumerate() {
-                self.memory.write8(CONTROL_BUFFER + at, byte);
-            }
+            self.memory.write_bytes(CONTROL_BUFFER, bytes);
         }
         let inward = setup.is_in();
         let transfer_type = match (length, inward) {
@@ -1518,9 +1515,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             Some((CODE_SUCCESS, _)) => {
                 let moved = length.saturating_sub(short.unwrap_or(0) as usize);
                 if let Data::In(buffer) = data {
-                    for (at, byte) in buffer.iter_mut().enumerate().take(moved) {
-                        *byte = self.memory.read8(CONTROL_BUFFER + at);
-                    }
+                    self.memory
+                        .read_bytes(CONTROL_BUFFER, crate::head_mut(buffer, moved));
                 }
                 Ok(moved)
             }
@@ -2023,9 +2019,7 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
             let Ok(address) = self.address(buffer) else {
                 break;
             };
-            for (at, &byte) in piece.iter().enumerate() {
-                self.memory.write8(buffer + at, byte);
-            }
+            self.memory.write_bytes(buffer, piece);
             let _ = self.enqueue(
                 &mut state.ring,
                 address,
@@ -2088,9 +2082,8 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
             bytes: [0; STREAM_BYTES],
             len,
         };
-        for (at, byte) in chunk.bytes.iter_mut().enumerate().take(len) {
-            *byte = self.memory.read8(buffer + at);
-        }
+        self.memory
+            .read_bytes(buffer, crate::head_mut(&mut chunk.bytes, len));
         // The request it was is queued again, unless the stream is halted
         // or given up: its recovery queues its own.
         if !state.halted && state.halts <= MAX_HALTS && !self.dead {
@@ -2141,9 +2134,7 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
             Data::In(_) if state.number_in == 0 => return Err(Error::NoPipe),
             Data::In(_) => true,
             Data::Out(bytes) => {
-                for (at, &byte) in bytes.iter().enumerate() {
-                    self.memory.write8(state.buffer + at, byte);
-                }
+                self.memory.write_bytes(state.buffer, bytes);
                 false
             }
         };
@@ -2177,9 +2168,8 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
             Some((CODE_SUCCESS | CODE_SHORT_PACKET, left)) => {
                 let moved = length.saturating_sub(left as usize);
                 if let Data::In(into) = data {
-                    for (at, byte) in into.iter_mut().enumerate().take(moved) {
-                        *byte = self.memory.read8(state.buffer + at);
-                    }
+                    self.memory
+                        .read_bytes(state.buffer, crate::head_mut(into, moved));
                 }
                 Ok(moved)
             }

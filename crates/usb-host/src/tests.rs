@@ -3,6 +3,7 @@
 
 mod absolute;
 mod bus;
+mod dma;
 mod isochronous;
 mod model;
 mod ohci;

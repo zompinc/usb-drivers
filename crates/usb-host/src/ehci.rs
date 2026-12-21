@@ -504,21 +504,16 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             return Err(Error::TooLong);
         }
         if let Data::Out(bytes) = &data {
-            for (at, &byte) in bytes.iter().enumerate() {
-                self.memory.write8(CONTROL_BUFFER + at, byte);
-            }
+            self.memory.write_bytes(CONTROL_BUFFER, bytes);
         }
-        for (at, byte) in setup.bytes().into_iter().enumerate() {
-            self.memory.write8(SETUP_BUFFER + at, byte);
-        }
+        self.memory.write_bytes(SETUP_BUFFER, &setup.bytes());
         let inward = setup.is_in();
         self.build_control(target, length, inward)?;
         let outcome = self.run_async();
         let moved = self.control_outcome(outcome, length)?;
         if let Data::In(buffer) = data {
-            for (at, slot) in buffer.iter_mut().enumerate().take(moved) {
-                *slot = self.memory.read8(CONTROL_BUFFER + at);
-            }
+            self.memory
+                .read_bytes(CONTROL_BUFFER, crate::head_mut(buffer, moved));
         }
         Ok(moved)
     }
@@ -827,9 +822,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             len,
         };
         let buffer = pipe_buffer(pipe, state.next);
-        for (at, slot) in packet.bytes.iter_mut().enumerate().take(len) {
-            *slot = self.memory.read8(buffer + at);
-        }
+        self.memory
+            .read_bytes(buffer, crate::head_mut(&mut packet.bytes, len));
         self.arm(pipe, state.next, state.length).ok()?;
         if let Some(Some(slot)) = self.pipes.get_mut(pipe) {
             slot.next = 1 - state.next;

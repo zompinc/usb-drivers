@@ -116,6 +116,38 @@ pub trait Dma {
     fn read8(&self, offset: usize) -> u8;
     /// Write the byte at `offset`.
     fn write8(&mut self, offset: usize, value: u8);
+    /// Read `bytes.len()` bytes from `offset`: by aligned words between
+    /// the ends, as an uncached window reads a word as fast as a byte. A
+    /// window with a faster copy says so here.
+    fn read_bytes(&self, offset: usize, bytes: &mut [u8]) {
+        let (head, words) = split(offset, bytes.len());
+        let (first, rest) = bytes.split_at_mut(head);
+        for (at, byte) in first.iter_mut().enumerate() {
+            *byte = self.read8(offset + at);
+        }
+        let (middle, last) = rest.split_at_mut(words * 4);
+        for (n, word) in middle.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *word = self.read32(offset + head + n * 4).to_le_bytes();
+        }
+        for (at, byte) in last.iter_mut().enumerate() {
+            *byte = self.read8(offset + head + words * 4 + at);
+        }
+    }
+    /// Write `bytes` at `offset`, by aligned words between the ends.
+    fn write_bytes(&mut self, offset: usize, bytes: &[u8]) {
+        let (head, words) = split(offset, bytes.len());
+        let (first, rest) = bytes.split_at(head);
+        for (at, &byte) in first.iter().enumerate() {
+            self.write8(offset + at, byte);
+        }
+        let (middle, last) = rest.split_at(words * 4);
+        for (n, word) in middle.as_chunks::<4>().0.iter().enumerate() {
+            self.write32(offset + head + n * 4, u32::from_le_bytes(*word));
+        }
+        for (at, &byte) in last.iter().enumerate() {
+            self.write8(offset + head + words * 4 + at, byte);
+        }
+    }
     /// The address the controller reaches the byte at `offset` by, if it
     /// has one below 4 GiB: EHCI's pointers are 32 bits.
     fn device_address(&self, offset: usize) -> Option<u32>;
@@ -127,6 +159,19 @@ pub trait Dma {
     /// Make every write before this visible to the controller before any
     /// write after it, to memory or to a register.
     fn barrier(&self);
+}
+
+/// `len` bytes at `offset`, as the bytes before the first aligned word
+/// and the whole words after them; the rest follow.
+fn split(offset: usize, len: usize) -> (usize, usize) {
+    let head = ((4 - offset % 4) % 4).min(len);
+    (head, (len - head) / 4)
+}
+
+/// The first `len` of `bytes`, or all of them if there are fewer.
+pub(crate) fn head_mut(bytes: &mut [u8], len: usize) -> &mut [u8] {
+    let len = len.min(bytes.len());
+    bytes.split_at_mut(len).0
 }
 
 /// Time, for the waits a bus needs.
