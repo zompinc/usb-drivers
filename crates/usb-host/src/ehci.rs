@@ -990,6 +990,10 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
         Controller::open_iso(self, target, endpoint, inward)
     }
 
+    fn iso_bytes(&self) -> usize {
+        ISO_BYTES
+    }
+
     fn iso_write(&mut self, iso: usize, packet: &[u8]) -> bool {
         Controller::iso_write(self, iso, packet)
     }

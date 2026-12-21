@@ -330,7 +330,10 @@ const _: () = assert!(
     STREAM_QUEUED < STREAM_BUFFERS && OUT_QUEUED < STREAM_BUFFERS - 1,
     "a stream's buffers outnumber what it ever holds"
 );
-const _: () = assert!(CONTROL_BYTES <= PAGE, "the control buffer fits its page");
+const _: () = assert!(
+    CONTROL_BYTES <= PAGE,
+    "every control transfer fits its page"
+);
 const _: () = assert!((MAX_SLOTS + 1) * 8 <= PAGE, "the array fits its page");
 const _: () = assert!(33 * 64 <= PAGE, "an input context fits its page");
 
@@ -1462,7 +1465,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         data: Data<'_>,
     ) -> Result<usize, Error> {
         let length = data.len();
-        if length > CONTROL_BYTES || length > usize::from(setup.length) {
+        if length > PAGE || length > usize::from(setup.length) {
             return Err(Error::TooLong);
         }
         if self.dead {
@@ -2203,6 +2206,14 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
         inward: bool,
     ) -> Result<usize, Error> {
         self.open_iso_endpoint(target, endpoint, inward)
+    }
+
+    fn control_bytes(&self) -> usize {
+        PAGE
+    }
+
+    fn iso_bytes(&self) -> usize {
+        crate::host::ISO_BYTES
     }
 
     fn iso_write(&mut self, iso: usize, packet: &[u8]) -> bool {
