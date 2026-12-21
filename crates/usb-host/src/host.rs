@@ -21,7 +21,7 @@
 //! `crate::ehci::Controller` always offered.
 
 use crate::Clock;
-use crate::usb::{Setup, Speed};
+use crate::usb::{CONFIGURATION, Configuration, DEVICE, Setup, Speed, is_control_packet};
 
 /// The largest control data stage.
 pub const CONTROL_BYTES: usize = 1024;
@@ -546,4 +546,61 @@ pub trait Host {
     fn close_iso(&mut self, iso: usize) {
         let _ = iso;
     }
+}
+
+/// Give the device at `target`, which [`Host::open`] gave and nothing has
+/// addressed, `address`, and read its configuration descriptor into
+/// `config`: the bytes that came, as far as `config` holds them.
+///
+/// # Errors
+///
+/// When a request fails.
+pub fn read_configuration<'a, H: Host>(
+    hc: &mut H,
+    target: &mut Target,
+    address: u8,
+    config: &'a mut [u8],
+) -> Result<&'a [u8], Error> {
+    let mut start = [0; 8];
+    let _ = hc.control(
+        target,
+        &Setup::get_descriptor(DEVICE, 0, 0, 8),
+        Data::In(&mut start),
+    )?;
+    let max_packet = if is_control_packet(start[7]) {
+        u16::from(start[7])
+    } else {
+        64
+    };
+    hc.assign(target, address, max_packet)?;
+    let header = config.get_mut(..9).ok_or(Error::TooLong)?;
+    let got = hc.control(
+        target,
+        &Setup::get_descriptor(CONFIGURATION, 0, 0, 9),
+        Data::In(header),
+    )?;
+    let total = config
+        .get(..got)
+        .and_then(Configuration::total_length)
+        .map_or(9, usize::from)
+        .min(config.len());
+    let length = u16::try_from(total).unwrap_or(9);
+    let got = hc.control(
+        target,
+        &Setup::get_descriptor(CONFIGURATION, 0, 0, length),
+        Data::In(config.get_mut(..total).unwrap_or_default()),
+    )?;
+    Ok(config.get(..got).unwrap_or_default())
+}
+
+/// Select the configuration `config` describes, as
+/// [`read_configuration`] read it.
+///
+/// # Errors
+///
+/// When the request fails.
+pub fn set_configuration<H: Host>(hc: &mut H, target: &Target, config: &[u8]) -> Result<(), Error> {
+    let value = Configuration::parse(config).map_or(1, |c| c.value);
+    let _ = hc.control(target, &Setup::set_configuration(value), Data::None)?;
+    Ok(())
 }
