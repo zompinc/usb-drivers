@@ -3,9 +3,12 @@
 //!
 //! # One TRB an interval
 //!
-//! Each isochronous endpoint has a ring of its own and [`ISO_PAGES`] pages
-//! of buffers, [`ISO_SLOTS`] packets of [`ISO_BYTES`]: one for every ring
-//! index, so the TRB at ring index `i` moves buffer `i`. Every Isoch TRB is one interval's packet, with
+//! Each isochronous endpoint has a ring of its own and up to
+//! [`ISO_PAGES`] pages of buffers, each page cut into slots of the
+//! endpoint's packet rounded up to a power of two, from 64 bytes to
+//! [`ISO_BYTES`]: up to [`ISO_SLOTS`] of them. A TRB takes a free slot
+//! when it is queued, and a slot is free again once its OUT packet moved,
+//! or the reader took its IN packet. Every Isoch TRB is one interval's packet, with
 //! Start Isoch ASAP set, so neither side names a frame: the controller
 //! runs a TD the next interval it can, and each following one the interval
 //! after (xHCI 1.2, 4.11.2.5). Each has IOC, so its transfer event comes
@@ -22,28 +25,28 @@
 //!
 //! # The program's side
 //!
-//! IN: [`ISO_IN_QUEUED`] requests stay queued; each packet read waits in
-//! the endpoint, at most [`ISO_HELD`] of them, until
+//! IN: up to [`ISO_IN_QUEUED`] requests stay queued; each packet read
+//! waits in the endpoint, at most [`ISO_HELD`] of them, until
 //! [`Host::iso_read`](crate::host::Host::iso_read) takes it, and a request
 //! is queued in its place as soon as it completes. A reader that falls
 //! behind loses the oldest packets, never the stream. OUT:
 //! [`Host::iso_write`](crate::host::Host::iso_write) queues one packet, up
-//! to [`ISO_OUT_QUEUED`] of them.
+//! to [`ISO_OUT_QUEUED`] of them. An endpoint with fewer slots, as one of
+//! large packets has, keeps three eighths of them queued and half held.
 //!
 //! # Riding out a busy processor
 //!
 //! The controller moves every packet itself; the processor only has to
-//! keep the queues topped up. Both queues are 12 ms deep, so a program can
-//! spend up to about 10 ms elsewhere, such as reading an SD card, and lose
+//! keep the queues topped up. For packets up to 512 bytes, both queues are
+//! 12 ms deep, so a program can spend up to about 10 ms elsewhere, such as
+//! reading an SD card, and lose
 //! no interval either way: the IN requests already queued go on capturing,
 //! and the packets wait in [`ISO_HELD`]. A program chooses how much of the
 //! OUT queue it fills, trading delay for the time it may be away.
 //!
-//! The buffers in use -- queued and held -- are at most
-//! `ISO_IN_QUEUED + ISO_HELD` or `ISO_OUT_QUEUED` consecutive ring indices,
-//! fewer than the ring's [`LINK_INDEX`], and each ring index has a buffer
-//! of its own, so no two of them share a buffer even where the ring wraps.
-//! A headset's two endpoints away that long give at most
+//! The slots in use -- queued and held -- are fewer than an endpoint has,
+//! so a TRB always finds one free. A headset's two endpoints away that
+//! long give at most
 //! `ISO_IN_QUEUED + ISO_OUT_QUEUED` transfer events, which fit the event
 //! ring.
 
@@ -53,21 +56,21 @@ use super::{
     TRB_CONFIGURE_ENDPOINT, TRB_IOC, TRB_SHORT, TRB_TYPE_SHIFT, Trouble,
 };
 use crate::host::{Endpoint, Error, ISO_BYTES, Target};
-use crate::iso::Held;
+use crate::iso::{Buffers, Held};
 use crate::usb::Speed;
 use crate::{Clock, Dma, Registers};
 
 /// The most isochronous endpoints open at once: a headset's two.
 pub const MAX_ISOS: usize = 4;
-/// Pages of an endpoint's buffers.
-pub(super) const ISO_PAGES: usize = 4;
-/// Packets in a buffer page.
-const PAGE_SLOTS: usize = PAGE / ISO_BYTES;
-/// Packets in an endpoint's buffers.
-pub(super) const ISO_SLOTS: usize = ISO_PAGES * PAGE_SLOTS;
-/// IN requests kept queued: 12 ms at one a microframe.
+/// The most pages of an endpoint's buffers: 128 KiB, a third of the pool.
+pub(super) const ISO_PAGES: usize = 32;
+/// The smallest slot.
+const MIN_SLOT: usize = 64;
+/// The most slots an endpoint has.
+pub(super) const ISO_SLOTS: usize = 256;
+/// IN requests kept queued at most: 12 ms at one a microframe.
 pub(super) const ISO_IN_QUEUED: usize = 96;
-/// IN packets kept for the reader: 16 ms at one a microframe.
+/// IN packets kept for the reader at most: 16 ms at one a microframe.
 pub(super) const ISO_HELD: usize = 128;
 /// OUT packets queued at most: 12 ms at one a microframe.
 pub(super) const ISO_OUT_QUEUED: usize = 96;
@@ -83,8 +86,12 @@ const EP_ISOCH_IN: u32 = 5;
 const CODE_MISSED_SERVICE: u8 = 23;
 
 const _: () = assert!(
-    ISO_SLOTS >= LINK_INDEX && ISO_IN_QUEUED + ISO_HELD < LINK_INDEX && ISO_OUT_QUEUED < LINK_INDEX,
-    "no two packets in use share a buffer"
+    ISO_IN_QUEUED + ISO_HELD < ISO_SLOTS && ISO_OUT_QUEUED < LINK_INDEX,
+    "a TRB always finds a free slot, and the ring room for it"
+);
+const _: () = assert!(
+    ISO_BYTES <= PAGE && PAGE.is_multiple_of(ISO_BYTES) && ISO_SLOTS <= 1 << 8,
+    "a slot never crosses a page, and is counted in a byte"
 );
 const _: () = assert!(
     ISO_IN_QUEUED + ISO_OUT_QUEUED < LINK_INDEX,
@@ -98,16 +105,24 @@ pub(super) struct Iso {
     inward: bool,
     pub(super) dci: u8,
     ring: Ring,
-    /// Its buffers' pages.
+    /// Its buffers' pages; the first [`Iso::pages`] are taken.
     buffers: [usize; ISO_PAGES],
+    pages: usize,
+    /// Bytes in a slot.
+    slot: usize,
+    /// Which slots are in use.
+    used: Buffers<{ ISO_SLOTS / 32 }>,
+    /// The slot each ring index's TRB moves.
+    slot_of: [u8; LINK_INDEX],
     /// The endpoint's largest packet.
     length: usize,
     /// The ring index of the oldest TRB the controller holds.
     oldest: usize,
     /// TRBs the controller holds.
     queued: usize,
-    /// IN: the packets read and not yet taken: their ring index and
-    /// length.
+    /// TRBs it may hold: IN requests kept queued, or OUT packets at most.
+    queue: usize,
+    /// IN: the packets read and not yet taken: their slot and length.
     held: Held<ISO_HELD>,
     missed: u32,
 }
@@ -115,12 +130,19 @@ pub(super) struct Iso {
 impl Iso {
     /// The pages it holds, for a slot's release.
     pub(super) fn pages(&self) -> impl Iterator<Item = usize> {
-        core::iter::once(self.ring.page).chain(self.buffers)
+        core::iter::once(self.ring.page).chain(self.buffers.into_iter().take(self.pages))
     }
 
-    fn buffer(&self, index: usize) -> usize {
-        let page = self.buffers.get(index / PAGE_SLOTS % ISO_PAGES).copied();
-        page.unwrap_or_default() + index % PAGE_SLOTS * ISO_BYTES
+    /// Where slot `slot` is.
+    fn buffer(&self, slot: usize) -> usize {
+        let per_page = PAGE / self.slot;
+        let page = self.buffers.get(slot / per_page).copied();
+        page.unwrap_or_default() + slot % per_page * self.slot
+    }
+
+    /// The slot ring index `index`'s TRB moves.
+    fn slot_at(&self, index: usize) -> usize {
+        self.slot_of.get(index).copied().map_or(0, usize::from)
     }
 
     fn miss(&mut self) {
@@ -129,8 +151,9 @@ impl Iso {
 
     /// Keep the IN packet read into ring index `at` for the reader,
     /// dropping the oldest if every place is taken.
-    fn hold(&mut self, at: usize, len: usize) {
-        if self.held.push(at, len).is_some() {
+    fn hold(&mut self, slot: usize, len: usize) {
+        if let Some(dropped) = self.held.push(slot, len) {
+            self.used.give(dropped);
             self.miss();
         }
     }
@@ -166,9 +189,12 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let mut slot = self.slot(target.slot)?;
         let dci = endpoint.number * 2 + u8::from(inward);
         let ring = self.take_ring()?;
+        let slot_bytes = length.next_power_of_two().max(MIN_SLOT);
+        let pages = (ISO_SLOTS * slot_bytes).div_ceil(PAGE).min(ISO_PAGES);
+        let slots = pages * PAGE / slot_bytes;
         let mut buffers = [0; ISO_PAGES];
         let mut taken = Ok(());
-        for buffer in &mut buffers {
+        for buffer in buffers.iter_mut().take(pages) {
             match self.take_page() {
                 Ok(page) => *buffer = page,
                 Err(error) => {
@@ -211,7 +237,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             });
         if let Err(error) = configured {
             self.give_page(ring.page);
-            for page in buffers {
+            for page in buffers.into_iter().take(pages) {
                 self.give_page(page);
             }
             return Err(error);
@@ -226,14 +252,23 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             dci,
             ring,
             buffers,
+            pages,
+            slot: slot_bytes,
+            used: Buffers::first(slots),
+            slot_of: [0; LINK_INDEX],
             length,
             oldest: 0,
             queued: 0,
-            held: Held::new(),
+            queue: (slots * 3 / 8).min(if inward {
+                ISO_IN_QUEUED
+            } else {
+                ISO_OUT_QUEUED
+            }),
+            held: Held::with_limit((slots / 2).min(ISO_HELD)),
             missed: 0,
         };
         if inward {
-            for _ in 0..ISO_IN_QUEUED {
+            for _ in 0..iso.queue {
                 self.queue_iso(&mut iso, None);
             }
             self.ring_doorbell(target.slot, dci);
@@ -247,10 +282,22 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     /// Put one Isoch TRB on the ring: an IN request for a whole packet, or
     /// `packet` OUT.
     fn queue_iso(&mut self, iso: &mut Iso, packet: Option<&[u8]>) {
-        let buffer = iso.buffer(iso.ring.enqueue);
-        let Ok(address) = self.address(buffer) else {
+        let Some(slot) = iso.used.take() else {
             return;
         };
+        let buffer = iso.buffer(slot);
+        let Ok(address) = self.address(buffer) else {
+            iso.used.give(slot);
+            return;
+        };
+        if let Some(entry) = iso.slot_of.get_mut(iso.ring.enqueue) {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "slots are counted in a byte"
+            )]
+            let slot = slot as u8;
+            *entry = slot;
+        }
         let (length, extra) = match packet {
             Some(bytes) => {
                 for (at, &byte) in bytes.iter().enumerate() {
@@ -304,16 +351,19 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                         known: expected,
                     });
                 }
+                let slot = iso.slot_at(at);
                 iso.oldest = (at + 1) % LINK_INDEX;
                 iso.queued -= 1;
                 if !good {
                     // A missed service, or a packet lost on the bus.
                     iso.miss();
                 }
+                if iso.inward && good {
+                    iso.hold(slot, iso.length.saturating_sub(left as usize));
+                } else {
+                    iso.used.give(slot);
+                }
                 if iso.inward {
-                    if good {
-                        iso.hold(at, iso.length.saturating_sub(left as usize));
-                    }
                     self.queue_iso(&mut iso, None);
                     self.ring_doorbell(iso.target.slot, iso.dci);
                 }
@@ -328,7 +378,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let Some(Some(mut iso)) = self.isos.get(index).copied() else {
             return false;
         };
-        if iso.inward || iso.queued >= ISO_OUT_QUEUED || packet.len() > iso.length {
+        if iso.inward || iso.queued >= iso.queue || packet.len() > iso.length {
             return false;
         }
         self.queue_iso(&mut iso, Some(packet));
@@ -341,7 +391,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
 
     pub(super) fn iso_room_of(&self, index: usize) -> usize {
         match self.isos.get(index).copied().flatten() {
-            Some(iso) if !iso.inward => ISO_OUT_QUEUED - iso.queued,
+            Some(iso) if !iso.inward => iso.queue - iso.queued,
             _ => 0,
         }
     }
@@ -358,12 +408,13 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         if !iso.inward {
             return None;
         }
-        let (at, len) = iso.held.pop()?;
+        let (slot, len) = iso.held.pop()?;
         let len = len.min(bytes.len());
-        let buffer = iso.buffer(at);
+        let buffer = iso.buffer(slot);
         for (offset, byte) in bytes.iter_mut().take(len).enumerate() {
             *byte = self.memory.read8(buffer + offset);
         }
+        iso.used.give(slot);
         if let Some(entry) = self.isos.get_mut(index) {
             *entry = Some(iso);
         }

@@ -44,7 +44,7 @@
 use super::{
     Controller, Error, FIRST_ISO_BUFFER, FIRST_ITD, FRAME_LIST, FRAMES, ITD_SLOT, PAGE, TERMINATE,
 };
-use crate::host::{Endpoint, ISO_BYTES, Target};
+use crate::host::{Endpoint, Target};
 use crate::iso::{Buffers, Held, Schedule};
 use crate::usb::Speed;
 use crate::{Clock, Dma, MILLISECOND, Registers};
@@ -52,6 +52,9 @@ use crate::{Clock, Dma, MILLISECOND, Registers};
 /// The most isochronous endpoints open at once: a headset's two, and two
 /// to spare.
 pub const MAX_ISOS: usize = 4;
+/// The largest packet an isochronous endpoint moves: a high-speed USB
+/// audio device's, a microframe's worth.
+pub const ISO_BYTES: usize = 64;
 /// Frames of packets an endpoint keeps queued: 16 ms.
 pub const ISO_FRAMES: usize = 16;
 /// IN packets kept for the reader: 16 ms at one a microframe.

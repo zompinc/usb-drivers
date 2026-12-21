@@ -44,12 +44,12 @@
 mod isochronous;
 
 pub use crate::host::{
-    CONTROL_BYTES, Data, Error, ISO_BYTES, PIPE_BYTES, Packet, RootPort, RootReset, Target,
+    CONTROL_BYTES, Data, Error, PIPE_BYTES, Packet, RootPort, RootReset, Target,
 };
 use crate::host::{Endpoint, Host, Place};
 use crate::usb::{Setup, Speed};
 use crate::{Clock, Dma, MILLISECOND, Parts, Registers, wait_for};
-pub use isochronous::{ISO_FRAMES, ISO_HELD, MAX_ISOS};
+pub use isochronous::{ISO_BYTES, ISO_FRAMES, ISO_HELD, MAX_ISOS};
 
 // ---------------------------------------------------------------------------
 // Registers
