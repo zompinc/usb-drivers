@@ -364,6 +364,65 @@ fn an_earpiece_idle_for_3_seconds_plays_again_at_once<B: Bench>() {
     no_violations(&bench);
 }
 
+fn an_earpiece_every_4_ms_gets_one_packet_each_4_ms_in_order<B: Bench>() {
+    let (bench, mut hc, target) = board::<B>();
+    let slow = Endpoint {
+        interval: 6,
+        ..EARPIECE
+    };
+    let earpiece = hc.open_iso(&target, &slow, false).expect("OUT");
+    let mut sent = 0;
+    for _ in 0..200 {
+        while hc.iso_room(earpiece) > 0 {
+            assert!(hc.iso_write(earpiece, &packet(sent, 24)), "taken");
+            sent += 1;
+        }
+        milliseconds(&bench, &mut hc, 1);
+    }
+    let got = received(&bench);
+    assert!(
+        (49..=51).contains(&got.len()),
+        "one each 4 ms: {}",
+        got.len()
+    );
+    assert!(
+        got.iter().enumerate().all(|(n, p)| *p == packet(n, 24)),
+        "in order"
+    );
+    assert_eq!(hc.iso_missed(earpiece), 0);
+}
+
+fn both_streams_go_on_after_1_5_seconds_away<B: Bench>() {
+    // Over the 1.024 s the EHCI frame list takes to come round, and under
+    // the 2.048 s of its microframe counter.
+    let (bench, mut hc, target) = board::<B>();
+    let microphone = hc.open_iso(&target, &MICROPHONE, true).expect("IN");
+    let earpiece = hc.open_iso(&target, &EARPIECE, false).expect("OUT");
+    let mut sent = 0;
+    while hc.iso_write(earpiece, &packet(sent, 24)) {
+        sent += 1;
+    }
+    bench.sleep(1500 * MILLISECOND);
+    hc.service(|_| {}).expect("the controller runs");
+    let _ = read_all(&mut hc, microphone);
+    let (before, mut heard) = (received(&bench).len(), 0);
+    for _ in 0..20 {
+        while hc.iso_room(earpiece) > 0 {
+            assert!(hc.iso_write(earpiece, &packet(sent, 24)), "taken");
+            sent += 1;
+        }
+        milliseconds(&bench, &mut hc, 1);
+        heard += read_all(&mut hc, microphone).len();
+    }
+    let after = received(&bench).len() - before;
+    assert!(
+        about::<B>(after, 160),
+        "the earpiece went on at once: {after}"
+    );
+    assert!(about::<B>(heard, 160), "and the microphone: {heard}");
+    no_violations(&bench);
+}
+
 fn packets_too_large_or_the_wrong_way_are_refused<B: Bench>() {
     let (bench, mut hc, target) = board::<B>();
     let big = Endpoint {
@@ -428,6 +487,16 @@ macro_rules! on {
             }
 
             #[test]
+            fn an_earpiece_every_4_ms_gets_one_packet_each_4_ms_in_order() {
+                super::an_earpiece_every_4_ms_gets_one_packet_each_4_ms_in_order::<$bench>();
+            }
+
+            #[test]
+            fn both_streams_go_on_after_1_5_seconds_away() {
+                super::both_streams_go_on_after_1_5_seconds_away::<$bench>();
+            }
+
+            #[test]
             fn packets_too_large_or_the_wrong_way_are_refused() {
                 super::packets_too_large_or_the_wrong_way_are_refused::<$bench>();
             }
@@ -446,4 +515,25 @@ fn ehci_refuses_a_full_speed_isochronous_endpoint() {
         hc.open_iso(&target, &EARPIECE, false),
         Err(Error::Unsupported)
     );
+}
+
+#[test]
+fn ehci_counts_packets_the_controller_missed_and_never_moves_them_late() {
+    let (bench, mut hc, target) = board::<Ehci>();
+    let microphone = hc.open_iso(&target, &MICROPHONE, true).expect("IN");
+    milliseconds(&bench, &mut hc, 4);
+    bench.0.borrow_mut().iso_skip = 3;
+    let mut heard = read_all(&mut hc, microphone);
+    // Past the frame list's round, where one left active would move.
+    for _ in 0..1100 {
+        milliseconds(&bench, &mut hc, 1);
+        heard.extend(read_all(&mut hc, microphone));
+    }
+    assert_eq!(hc.iso_missed(microphone), 3, "the three missed");
+    assert_eq!(heard.len(), bench.traffic(0x83).sent, "every one that came");
+    assert!(
+        heard.iter().enumerate().all(|(n, p)| *p == packet(n, 24)),
+        "in order, none twice"
+    );
+    no_violations(&bench);
 }

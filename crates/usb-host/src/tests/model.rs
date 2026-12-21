@@ -134,6 +134,9 @@ pub(super) struct Model {
     pub(super) iso: BTreeMap<(usize, u8), IsoTraffic>,
     /// IN packets come this short of what was asked.
     pub(super) iso_short: usize,
+    /// Leave this many of the next isochronous transactions active, as a
+    /// controller does that could not reach them in their microframe.
+    pub(super) iso_skip: u32,
     /// The microframe each word last written with bit 31 set (an iTD
     /// transaction's Active) was written in, by offset.
     activated: BTreeMap<usize, u64>,
@@ -161,6 +164,7 @@ impl Model {
             split_starts: Vec::new(),
             iso: BTreeMap::new(),
             iso_short: 0,
+            iso_skip: 0,
             activated: BTreeMap::new(),
         }))
     }
@@ -414,6 +418,10 @@ impl Model {
             let word = itd + 4 + 4 * microframe;
             let transaction = self.read32(word);
             if transaction & (1 << 31) == 0 {
+                continue;
+            }
+            if self.iso_skip > 0 {
+                self.iso_skip -= 1;
                 continue;
             }
             let length = ((transaction >> 16) & 0xFFF) as usize;
