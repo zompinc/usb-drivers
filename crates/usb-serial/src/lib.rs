@@ -6,7 +6,7 @@
 //! stream that never waits, and a bulk IN stream read a chunk at a time.
 //! `src/user/system/native/drivers/usb/usbserial` gives it over the
 //! interface channel `usbhid` exports (`ferrix-usbif`); the tests in
-//! `xhci-host` give it over the bus itself, against a model
+//! `usb-host` give it over the bus itself, against a model
 //! controller and a model chip.
 //!
 //! * [`ftdi`]: the chips, their vendor requests, divisors and status bytes;
