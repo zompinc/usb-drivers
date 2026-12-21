@@ -20,7 +20,7 @@
 //! From the USB Device Class Definition for Video Devices, 1.1 and 1.5.
 
 use crate::host::{self, Data, Endpoint, Host, Target};
-use crate::usb::Setup;
+use crate::usb::{Setup, Speed};
 
 const INTERFACE: u8 = 4;
 const ENDPOINT: u8 = 5;
@@ -685,9 +685,15 @@ impl Webcam {
             &set_cur(COMMIT, interface, length),
             Data::Out(answer.get(..size).unwrap_or_default()),
         )?;
+        // Several transactions a microframe are high speed's alone.
+        let transactions = if self.target.speed == Speed::High {
+            hc.iso_transactions()
+        } else {
+            1
+        };
         let (alternate, enough) = self
             .camera
-            .alternate_for(probe.max_payload, hc.iso_bytes(), hc.iso_transactions())
+            .alternate_for(probe.max_payload, hc.iso_bytes(), transactions)
             .ok_or(Error::NoBandwidth)?;
         let endpoint = alternate.endpoint(self.camera.endpoint & 0x0F);
         let iso = hc.open_iso(&self.target, &endpoint, true)?;
