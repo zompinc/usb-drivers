@@ -469,11 +469,16 @@ fn plugged<B: Bench>() -> (B, B::Hc, Target) {
 
 /// The high-speed device on root port 0, reset and opened.
 fn opened(hc: &mut impl Host) -> Target {
-    assert_eq!(hc.reset_root_port(0), RootReset::Ready(Speed::High));
+    opened_at(hc, Speed::High)
+}
+
+/// The device of `speed` on root port 0, reset and opened.
+fn opened_at(hc: &mut impl Host, speed: Speed) -> Target {
+    assert_eq!(hc.reset_root_port(0), RootReset::Ready(speed));
     let place = Place {
         root_port: 0,
         route: 0,
-        speed: Speed::High,
+        speed,
         translator: None,
     };
     hc.open(&place).expect("a slot")
@@ -893,12 +898,14 @@ mod camera {
                 "{max_packet:#x}"
             );
         }
-        target.speed = Speed::Full;
-        assert_eq!(
-            hc.open_iso(&target, &WIDE, true),
-            Err(Error::TooLong),
-            "several transactions only at high speed"
-        );
+        for speed in [Speed::Full, Speed::Super] {
+            target.speed = speed;
+            assert_eq!(
+                hc.open_iso(&target, &WIDE, true),
+                Err(Error::TooLong),
+                "several transactions only at high speed"
+            );
+        }
     }
 }
 
@@ -1007,6 +1014,19 @@ mod webcam {
             }));
         assert_eq!(hc.iso_missed(streaming.iso), 0);
         no_violations(&bench);
+    }
+
+    #[test]
+    fn a_full_speed_camera_gets_one_transaction_a_frame() {
+        let mut camera = model::xhci::camera(20_000, 3 * 1024);
+        camera.speed = Speed::Full;
+        let (_bench, mut hc) = Xhci::with(camera);
+        let target = opened_at(&mut hc, Speed::Full);
+        let mut webcam = Webcam::enumerate(&mut hc, target, 1).expect("a camera");
+        let vga = webcam.camera.frame(Kind::Mjpeg, 640, 480).expect("640x480");
+        let streaming = webcam.start(&mut hc, &vga).expect("streaming");
+        assert_eq!(streaming.alternate.setting, 3, "the largest of one");
+        assert!(!streaming.enough);
     }
 
     #[test]
