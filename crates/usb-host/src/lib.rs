@@ -24,6 +24,8 @@
 //! * [`xhci`]: that one -- the hand-over from firmware, its rings, device
 //!   slots, and control, interrupt, bulk and isochronous transfers;
 //! * `storage` (feature `storage`): a disk over the bulk-only transport;
+//! * [`uac`]: USB Audio Class 2.0 headsets -- their streams, read from
+//!   the configuration, and the requests that set them going;
 //! * [`usb`]: the standard requests and descriptors;
 //! * [`hub`]: the hub class's requests and port status;
 //! * `hid` (feature `hid`): the boot protocol's reports, and the events
@@ -67,6 +69,7 @@ pub mod ohci;
 pub mod report;
 #[cfg(feature = "storage")]
 pub mod storage;
+pub mod uac;
 pub mod usb;
 #[cfg(feature = "hid")]
 pub mod watch;
