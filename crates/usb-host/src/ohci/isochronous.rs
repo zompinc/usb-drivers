@@ -35,6 +35,7 @@ use super::{
     FIRST_ITD, ISO_ANCHOR, ITD_SLOT, TD_NO_INTERRUPT, ed_control, iso_ed,
 };
 use crate::host::{Endpoint, Target};
+use crate::iso::{Buffers, Held, Schedule};
 use crate::usb::Speed;
 use crate::{Clock, Dma, Registers};
 
@@ -75,7 +76,7 @@ const OFFSET_NOT_ACCESSED: u32 = 0xE000;
 /// The page bits of an address.
 const PAGE_BITS: u32 = !0xFFF;
 
-const _: () = assert!(BUFFER_SLOTS <= 32, "a bit for each buffer");
+const _: () = assert!(BUFFER_SLOTS == 32, "a bit for each buffer");
 const _: () = assert!(
     (ISO_QUEUED + 1) * 1024 < 32_768,
     "a full queue spans under half the counter"
@@ -98,88 +99,47 @@ const fn buffer(iso: usize, slot: usize) -> usize {
 pub(super) struct Iso {
     inward: bool,
     max_packet: usize,
-    /// Frames between packets.
-    step: u16,
+    /// The frame each packet is due in.
+    schedule: Schedule,
     /// The ring index of the oldest ITD queued.
     oldest: usize,
     /// How many ITDs are queued.
     queued: usize,
-    /// The frame the next packet queued is due in, once one has been.
-    next_frame: Option<u16>,
     /// The buffer each ITD moves.
     buffers: [u8; ISO_RING],
-    /// The buffers in use, a bit each.
-    used: u32,
-    /// IN packets read and not taken, oldest first: buffer and length.
-    held: [(u8, u16); ISO_HELD],
-    held_start: usize,
-    held_len: usize,
+    /// The buffers in use.
+    pool: Buffers<1>,
+    /// IN packets read and not taken: buffer and length.
+    held: Held<ISO_HELD>,
     missed: u32,
 }
 
 impl Iso {
-    /// A free buffer, taken.
-    fn take_buffer(&mut self) -> Option<usize> {
-        let slot = (!self.used).trailing_zeros() as usize;
-        if slot >= BUFFER_SLOTS {
-            return None;
-        }
-        self.used |= 1 << slot;
-        Some(slot)
-    }
-
-    fn give_buffer(&mut self, slot: usize) {
-        self.used &= !(1 << slot);
+    fn miss(&mut self) {
+        self.missed = self.missed.saturating_add(1);
     }
 
     /// Hold an IN packet for the reader, dropping the oldest if they are
     /// all held.
     fn hold(&mut self, slot: usize, length: usize) {
-        if self.held_len == ISO_HELD
-            && let Some((dropped, _)) = self.pop_held()
-        {
-            self.give_buffer(dropped);
-            self.missed = self.missed.saturating_add(1);
-        }
-        let at = (self.held_start + self.held_len) % ISO_HELD;
-        if let Some(place) = self.held.get_mut(at) {
-            *place = (slot as u8, length as u16);
-            self.held_len += 1;
+        if let Some(dropped) = self.held.push(slot, length) {
+            self.pool.give(dropped);
+            self.miss();
         }
     }
 
-    /// The oldest packet held, no longer held: its buffer and length.
-    fn pop_held(&mut self) -> Option<(usize, usize)> {
-        if self.held_len == 0 {
-            return None;
-        }
-        let (slot, length) = *self.held.get(self.held_start)?;
-        self.held_start = (self.held_start + 1) % ISO_HELD;
-        self.held_len -= 1;
-        Some((usize::from(slot), usize::from(length)))
-    }
-
-    /// The frame the next packet goes in, and the one after it due next.
-    /// The frame due is kept only while it is no further ahead of `now`
-    /// than the packets queued before it reach: otherwise the queue ran
-    /// dry, fell behind or sat idle (perhaps for long enough that the 16-bit
-    /// frame counter came round), and starts again [`LEAD`] frames ahead,
-    /// counting one interval missed.
+    /// The frame the next packet goes in: [`LEAD`] frames ahead of `now`
+    /// if the queue ran dry, fell behind or sat idle, counting one
+    /// interval missed.
     fn schedule(&mut self, now: u16) -> u16 {
-        let soonest = now.wrapping_add(LEAD);
-        // The next one due is an interval past the newest queued, so as
-        // much as `queued + 1` intervals past the oldest.
-        let reach = i32::from(self.step) * (self.queued as i32 + 1);
-        let frame = match self.next_frame {
-            Some(due) if (0..=reach).contains(&i32::from(due.wrapping_sub(soonest) as i16)) => due,
-            Some(_) => {
-                self.missed = self.missed.saturating_add(1);
-                soonest
-            }
-            None => soonest,
-        };
-        self.next_frame = Some(frame.wrapping_add(self.step));
-        frame
+        let (frame, missed) = self
+            .schedule
+            .place(u32::from(now.wrapping_add(LEAD)), self.queued);
+        if missed {
+            self.miss();
+        }
+        // The schedule counts in 16 bits, as the frame number does.
+        frame as u16
     }
 }
 
@@ -230,15 +190,12 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let mut state = Iso {
             inward,
             max_packet,
-            step: 1 << exponent,
+            schedule: Schedule::new(1 << exponent, 16),
             oldest: 0,
             queued: 0,
-            next_frame: None,
             buffers: [0; ISO_RING],
-            used: 0,
-            held: [(0, 0); ISO_HELD],
-            held_start: 0,
-            held_len: 0,
+            pool: Buffers::new(),
+            held: Held::new(),
             missed: 0,
         };
         self.top_up(iso, &mut state)?;
@@ -253,7 +210,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     /// free.
     fn top_up(&mut self, iso: usize, state: &mut Iso) -> Result<(), Error> {
         while state.inward && state.queued < ISO_QUEUED {
-            let Some(slot) = state.take_buffer() else {
+            let Some(slot) = state.pool.take() else {
                 break;
             };
             self.queue_itd(iso, state, slot, state.max_packet)?;
@@ -322,10 +279,10 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                 let length = ((status & STATUS_SIZE) as usize).min(state.max_packet);
                 state.hold(slot, length);
             } else {
-                state.give_buffer(slot);
+                state.pool.give(slot);
             }
             if !moved {
-                state.missed = state.missed.saturating_add(1);
+                state.miss();
             }
             state.oldest = (state.oldest + 1) % ISO_RING;
             state.queued -= 1;
@@ -352,7 +309,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         {
             return false;
         }
-        let Some(slot) = state.take_buffer() else {
+        let Some(slot) = state.pool.take() else {
             return false;
         };
         let start = buffer(iso, slot);
@@ -396,13 +353,13 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     pub fn iso_read(&mut self, iso: usize, bytes: &mut [u8]) -> Option<usize> {
         self.reap(iso);
         let mut state = self.isos.get(iso).copied().flatten()?;
-        let (slot, length) = state.pop_held()?;
+        let (slot, length) = state.held.pop()?;
         let start = buffer(iso, slot);
         let length = length.min(bytes.len());
         for (at, place) in bytes.iter_mut().enumerate().take(length) {
             *place = self.memory.read8(start + at);
         }
-        state.give_buffer(slot);
+        state.pool.give(slot);
         let _ = self.top_up(iso, &mut state);
         if let Some(place) = self.isos.get_mut(iso) {
             *place = Some(state);
