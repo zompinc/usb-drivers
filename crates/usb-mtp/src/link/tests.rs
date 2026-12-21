@@ -93,13 +93,17 @@ const IDENTITY: Identity = Identity {
 #[derive(Default)]
 struct Host {
     out: VecDeque<Vec<u8>>,
-    /// The transfer queued, and whether it may end with an empty packet.
-    queued: Option<(Vec<u8>, bool)>,
+    /// The transfer queued. Whether it ends with an empty packet is
+    /// decided when it goes, as a controller does once its buffer drains.
+    queued: Option<Vec<u8>>,
     sent: Vec<(Vec<u8>, bool)>,
     empty_packet: bool,
     /// The event queued on the interrupt endpoint, and those that went.
     event: Option<Vec<u8>>,
     events: Vec<Vec<u8>>,
+    /// The most a bulk write takes, if less than it is given: a
+    /// controller with a smaller buffer than a piece.
+    room: Option<usize>,
 }
 
 impl Endpoints for Host {
@@ -132,12 +136,13 @@ impl Endpoints for Host {
         assert_eq!(address, BULK_IN);
         assert!(self.queued.is_none(), "one transfer at a time");
         assert!(bytes.len() <= PIECE, "the controller's buffer");
-        self.queued = Some((bytes.to_vec(), self.empty_packet));
-        Ok(bytes.len())
+        let n = bytes.len().min(self.room.unwrap_or(PIECE));
+        self.queued = Some(bytes[..n].to_vec());
+        Ok(n)
     }
 
     fn pending(&self, _: u8) -> usize {
-        self.queued.as_ref().map_or(0, |q| q.0.len())
+        self.queued.as_ref().map_or(0, Vec::len)
     }
 
     fn set_zero_length_packets(&mut self, address: u8, on: bool) {
@@ -167,7 +172,7 @@ impl Host {
     /// The controller sends what is queued.
     fn send(&mut self) {
         if let Some(t) = self.queued.take() {
-            self.sent.push(t);
+            self.sent.push((t, self.empty_packet));
         }
         if let Some(e) = self.event.take() {
             self.events.push(e);
@@ -218,7 +223,12 @@ fn data_then_response_each_its_own_transfer() {
 /// Opens a session, then asks for the file: the transfers after the
 /// session's response.
 fn get_file(card: &mut Card) -> Vec<(Vec<u8>, bool)> {
-    let (mut link, mut host) = (Link::new(), Host::default());
+    get_file_through(card, Host::default())
+}
+
+/// The same, through `host`.
+fn get_file_through(card: &mut Card, mut host: Host) -> Vec<(Vec<u8>, bool)> {
+    let mut link = Link::new();
     host.out.push_back(command(op::OPEN_SESSION, 0, &[1]));
     host.out.push_back(command(op::GET_OBJECT, 1, &[1]));
     run_with(&mut link, &mut host, card);
@@ -252,6 +262,33 @@ fn a_container_of_whole_packets_ends_with_an_empty_one() {
     let sent = get_file(&mut card);
     let pieces: Vec<_> = sent.iter().map(|t| (t.0.len(), t.1)).collect();
     assert_eq!(pieces, [(4096, false), (4096, true), (12, true)]);
+}
+
+#[test]
+fn a_last_piece_taken_in_parts_ends_the_container_only_with_its_last_part() {
+    // A last piece of 2896 bytes, through a controller that takes 2048 at
+    // a time: an empty packet after the first part would end the data
+    // phase 848 bytes early.
+    let mut card = Card {
+        len: 4096 + 2896 - 12,
+        ready: true,
+    };
+    let host = Host {
+        room: Some(2048),
+        ..Host::default()
+    };
+    let sent = get_file_through(&mut card, host);
+    let pieces: Vec<_> = sent.iter().map(|t| (t.0.len(), t.1)).collect();
+    assert_eq!(
+        pieces,
+        [
+            (2048, false),
+            (2048, false),
+            (2048, false),
+            (848, true),
+            (12, true)
+        ]
+    );
 }
 
 #[test]
