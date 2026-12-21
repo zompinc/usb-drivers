@@ -163,21 +163,23 @@ impl Iso {
     }
 }
 
-/// How far `frame` is behind `now`, in frames: 0 for the frame the
-/// controller is in, and over half the count for one ahead of it.
-const fn frames_behind(now: u32, frame: u32) -> u32 {
-    now.wrapping_sub(frame) & FRAME_MASK
-}
+/// The furthest ahead of the controller a packet is ever queued, in
+/// frames: the queue's reach at the longest interval, and the lead.
+const FURTHEST: u32 = (((ISO_FRAMES + 1) << (MAX_INTERVAL - 4)) + 4) as u32;
 
-/// Whether `frame` went by at least `frames` frames ago.
+/// Whether `frame` went by at least `frames` frames ago. A frame is ahead
+/// only as far as a packet is ever queued, so one left from before an
+/// absence of up to 2.048 s, less that, counts as gone by.
 const fn gone_by(now: u32, frame: u32, frames: u32) -> bool {
-    let behind = frames_behind(now, frame);
-    behind >= frames && behind <= FRAME_MASK / 2
+    let ahead = frame.wrapping_sub(now) & FRAME_MASK;
+    let behind = now.wrapping_sub(frame) & FRAME_MASK;
+    behind >= frames && !(ahead > 0 && ahead <= FURTHEST)
 }
 
 impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     /// Open isochronous endpoint `endpoint` of `target`, IN if `inward`:
-    /// its index. An IN endpoint's requests are queued at once.
+    /// its index. An IN endpoint's requests are queued at once. A
+    /// `bInterval` over 9 (32 ms) is taken as 9.
     ///
     /// # Errors
     ///
@@ -356,26 +358,29 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     }
 
     /// Take iTD `index` of `iso` out of its frame's entry, whose frame the
-    /// controller is not in.
-    fn unlink_itd(&mut self, iso: usize, index: usize, frame: u32) {
+    /// controller is not in: whether it was found there. One that was not
+    /// is kept, never written for another frame.
+    fn unlink_itd(&mut self, iso: usize, index: usize, frame: u32) -> bool {
         let at = itd(iso, index);
         let Ok(address) = self.address(at) else {
-            return;
+            return false;
         };
         let following = self.memory.read32(at + ITD_NEXT);
         // Its predecessor: the entry, or another endpoint's iTD.
         let mut previous = FRAME_LIST + (frame as usize % FRAMES) * 4;
+        // Each endpoint has at most one iTD in a frame's entry.
         for _ in 0..=MAX_ISOS {
             let link = self.memory.read32(previous);
             if link & !0x1F == address && link & 0b111 == 0 {
                 self.memory.write32(previous, following);
-                return;
+                return true;
             }
             match self.itd_offset(link) {
                 Some(next) => previous = next + ITD_NEXT,
-                None => return,
+                None => return false,
             }
         }
+        false
     }
 
     /// The offset of the iTD `link` points at, if it is one of ours.
@@ -432,6 +437,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             state.oldest = (state.oldest + 1) % ISO_QUEUED;
             state.queued -= 1;
         }
+        // What the controller wrote to the buffers, after the words that
+        // said it was done.
+        self.memory.barrier();
         self.leave_frames(iso, &mut state, now);
         if !state.inward && state.queued == 0 {
             let soonest = self.microframe() + self.iso_lead;
@@ -454,10 +462,13 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                     .packets
                     .get(state.oldest)
                     .is_some_and(|packet| usize::from(packet.itd) == state.first_itd);
-            if state.itds == 0 || in_use || !gone_by(now, u32::from(frame), 1) {
+            if state.itds == 0
+                || in_use
+                || !gone_by(now, u32::from(frame), 1)
+                || !self.unlink_itd(iso, state.first_itd, u32::from(frame))
+            {
                 break;
             }
-            self.unlink_itd(iso, state.first_itd, u32::from(frame));
             state.first_itd = (state.first_itd + 1) % ITD_RING;
             state.itds -= 1;
         }
@@ -508,7 +519,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             .get(iso)
             .copied()
             .flatten()
-            .filter(|state| !state.inward)
+            .filter(|state| !state.inward && state.itds < ITD_RING)
             .map_or(0, |state| state.capacity - state.queued)
     }
 
@@ -567,7 +578,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                     .write32(itd(iso, index) + ITD_TRANSACTIONS + 4 * microframe, 0);
             }
             if let Some(&frame) = state.frames.get(index) {
-                self.unlink_itd(iso, index, u32::from(frame));
+                let _ = self.unlink_itd(iso, index, u32::from(frame));
             }
         }
         self.memory.barrier();
