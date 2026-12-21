@@ -53,7 +53,7 @@ impl<const N: usize> Held<N> {
     }
 }
 
-#[cfg(feature = "ohci")]
+#[cfg(any(feature = "ohci", feature = "ehci"))]
 /// Which of `32 * WORDS` buffers are in use, a bit each, so a buffer is
 /// never in two places.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,7 +61,7 @@ pub(crate) struct Buffers<const WORDS: usize> {
     used: [u32; WORDS],
 }
 
-#[cfg(feature = "ohci")]
+#[cfg(any(feature = "ohci", feature = "ehci"))]
 impl<const WORDS: usize> Buffers<WORDS> {
     pub(crate) const fn new() -> Self {
         Self { used: [0; WORDS] }
@@ -88,7 +88,7 @@ impl<const WORDS: usize> Buffers<WORDS> {
     }
 }
 
-#[cfg(feature = "ohci")]
+#[cfg(any(feature = "ohci", feature = "ehci"))]
 /// When an endpoint's packets are due, in the (micro)frames of a
 /// controller's counter, which comes round every `2^bits` of them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -100,7 +100,7 @@ pub(crate) struct Schedule {
     next: Option<u32>,
 }
 
-#[cfg(feature = "ohci")]
+#[cfg(any(feature = "ohci", feature = "ehci"))]
 impl Schedule {
     /// A packet every `step` (micro)frames. The packets an endpoint may
     /// queue must span less than half the counter, or one due far ahead
@@ -134,15 +134,29 @@ impl Schedule {
         self.next = Some(at.wrapping_add(self.step) & self.mask);
         (at, missed)
     }
+
+    /// For a queue that ran dry: forget the (micro)frame due once
+    /// `soonest` is past it, and say whether it was.
+    #[cfg(feature = "ehci")]
+    pub(crate) fn lapse(&mut self, soonest: u32) -> bool {
+        let soonest = soonest & self.mask;
+        let lapsed = self
+            .next
+            .is_some_and(|due| due.wrapping_sub(soonest) & self.mask > self.step);
+        if lapsed {
+            self.next = None;
+        }
+        lapsed
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "ohci")]
+    #[cfg(any(feature = "ohci", feature = "ehci"))]
     use std::vec::Vec;
 
     use super::Held;
-    #[cfg(feature = "ohci")]
+    #[cfg(any(feature = "ohci", feature = "ehci"))]
     use super::{Buffers, Schedule};
 
     #[test]
@@ -156,7 +170,7 @@ mod tests {
         assert_eq!(held.pop(), None);
     }
 
-    #[cfg(feature = "ohci")]
+    #[cfg(any(feature = "ohci", feature = "ehci"))]
     #[test]
     fn buffers_are_taken_once_until_given_back() {
         let mut buffers = Buffers::<2>::new();
@@ -167,7 +181,18 @@ mod tests {
         assert_eq!(buffers.take(), Some(40));
     }
 
-    #[cfg(feature = "ohci")]
+    #[cfg(any(feature = "ohci", feature = "ehci"))]
+    #[test]
+    #[cfg(feature = "ehci")]
+    fn a_schedule_that_ran_dry_lapses_once_soonest_is_past_it() {
+        let mut schedule = Schedule::new(1, 14);
+        assert_eq!(schedule.place(100, 0), (100, false));
+        assert!(!schedule.lapse(101), "due now");
+        assert!(schedule.lapse(110), "gone by");
+        assert!(!schedule.lapse(110), "once");
+        assert_eq!(schedule.place(120, 0), (120, false), "counted already");
+    }
+
     #[test]
     fn a_schedule_keeps_its_place_only_within_reach() {
         let mut schedule = Schedule::new(8, 11);
