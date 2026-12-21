@@ -1,5 +1,5 @@
-//! A USB host as logic over registers and DMA memory: an EHCI or an xHCI
-//! controller, the hubs behind it, and the keyboards, mice and disks behind
+//! A USB host as logic over registers and DMA memory: an EHCI, OHCI or
+//! xHCI controller, the hubs behind it, and the keyboards, mice and disks behind
 //! those.
 //!
 //! In ferrix, where this crate came from, `usbhid` runs it in a ring-3
@@ -16,6 +16,9 @@
 //! * [`host`]: what the bus asks of a controller, whichever it is;
 //! * `ehci` (feature `ehci`): that controller -- its reset, its two
 //!   schedules, control transfers, and interrupt pipes polled every frame;
+//! * `ohci` (feature `ohci`): the full- and low-speed controller beside an
+//!   EHCI -- control transfers, interrupt pipes and isochronous endpoints,
+//!   polled, as a full-speed headset on the Orange Pi's host port needs;
 //! * [`xhci`]: that one -- the hand-over from firmware, its rings, device
 //!   slots, and control, interrupt, bulk and isochronous transfers;
 //! * `storage` (feature `storage`): a disk over the bulk-only transport;
@@ -80,7 +83,8 @@ pub trait Registers {
     fn write32(&mut self, offset: u32, value: u32);
 }
 
-/// The memory the controller walks: `ehci::AREA_BYTES` bytes, or what
+/// The memory the controller walks: `ehci::AREA_BYTES` or `ohci::AREA_BYTES`
+/// bytes, or what
 /// [`xhci::area_bytes`] says, that the program and the controller see alike,
 /// a page at a time wherever each page is.
 pub trait Dma {

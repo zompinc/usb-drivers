@@ -1,6 +1,6 @@
 [package]
 name = "usb-host"
-description = "A USB host as logic over registers and DMA memory: xHCI, hubs, and control, interrupt, bulk and isochronous transfers; EHCI, HID keyboards and mice and bulk-only disks as features"
+description = "A USB host as logic over registers and DMA memory: xHCI, hubs, and control, interrupt, bulk and isochronous transfers; EHCI, OHCI, HID keyboards and mice and bulk-only disks as features"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
