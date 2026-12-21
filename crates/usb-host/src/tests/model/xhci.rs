@@ -52,6 +52,7 @@ const STALL: u8 = 6;
 const SHORT: u8 = 13;
 const RING_UNDERRUN: u8 = 14;
 const RING_OVERRUN: u8 = 15;
+const MISSED_SERVICE: u8 = 23;
 /// Endpoint context types (Table 6-9).
 const ISOCH_OUT: u32 = 1;
 const ISOCH_IN: u32 = 5;
@@ -177,6 +178,13 @@ pub(in crate::tests) struct Xhci {
     pub(in crate::tests) iso: std::collections::BTreeMap<(usize, u8), IsoTraffic>,
     /// IN packets come this short of what was asked.
     pub(in crate::tests) iso_short: usize,
+    /// The next IN TDs this many end with Missed Service Error, each its
+    /// own event, as a controller that could not serve them in time.
+    pub(in crate::tests) iso_missed: usize,
+    /// The next IN TDs this many are passed over, with one Missed Service
+    /// Error event whose TRB pointer is 0 (xHCI 4.10.3.2), as a controller
+    /// that fell behind skips them.
+    pub(in crate::tests) iso_skipped: usize,
     /// The microframes served so far.
     microframe: u64,
 }
@@ -243,6 +251,8 @@ impl Xhci {
             events: 0,
             iso: std::collections::BTreeMap::new(),
             iso_short: 0,
+            iso_missed: 0,
+            iso_skipped: 0,
             microframe: 0,
         }))
     }
@@ -1327,6 +1337,36 @@ impl Xhci {
         let asked = (status & 0x1_FFFF) as usize;
         if (control >> 10) & 0x3F != 5 || control & (1 << 5) == 0 || control & (1 << 31) == 0 {
             self.violation(format!("an isochronous TRB of {control:#x}"));
+        }
+        if ep.kind == ISOCH_IN && self.iso_skipped > 0 {
+            // Pass over the TDs queued, up to the count, with one event
+            // that names none of them.
+            let mut skipped = 1;
+            let (mut after, mut after_cycle) = (pointer, cycle);
+            while skipped < self.iso_skipped {
+                let (mut p, mut c) = (after, after_cycle);
+                if self.next_trb(&mut p, &mut c).is_none() {
+                    break;
+                }
+                (after, after_cycle) = (p, c);
+                skipped += 1;
+            }
+            self.iso_skipped = 0;
+            if let Some(state) = self.slots[slot].as_mut() {
+                state.eps[dci].dequeue = after;
+                state.eps[dci].cycle = after_cycle;
+            }
+            self.transfer_event(slot, dci, 0, MISSED_SERVICE, 0);
+            return;
+        }
+        if ep.kind == ISOCH_IN && self.iso_missed > 0 {
+            self.iso_missed -= 1;
+            if let Some(state) = self.slots[slot].as_mut() {
+                state.eps[dci].dequeue = pointer;
+                state.eps[dci].cycle = cycle;
+            }
+            self.transfer_event(slot, dci, at, MISSED_SERVICE, asked as u32);
+            return;
         }
         if asked > ep.max_packet as usize {
             self.violation(format!("an isochronous TRB of {asked} bytes"));
