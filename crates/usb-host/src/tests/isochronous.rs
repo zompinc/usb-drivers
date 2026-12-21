@@ -89,15 +89,11 @@ impl Bench for Xhci {
 
 struct Ehci(model::Shared);
 
-impl Bench for Ehci {
-    type Hc = crate::ehci::Controller<model::Regs, model::Memory, model::Time>;
-    /// The model's threshold of two microframes, a frame, and up to a
-    /// frame more for where in its frame the controller is.
-    const LEAD: usize = 2 + 8 + 8;
-
-    fn start() -> (Self, Self::Hc) {
+impl Ehci {
+    /// The model with `device` on root port 0, and the controller started.
+    fn with(device: model::Device) -> (Self, <Self as Bench>::Hc) {
         let shared = model::Model::new();
-        let device = shared.borrow_mut().add(headset());
+        let device = shared.borrow_mut().add(device);
         shared.borrow_mut().plug_root(0, device);
         let hc = crate::ehci::Controller::start(Parts {
             registers: model::Regs(shared.clone()),
@@ -107,6 +103,17 @@ impl Bench for Ehci {
         .map_err(|(error, _)| error)
         .expect("the controller starts");
         (Self(shared), hc)
+    }
+}
+
+impl Bench for Ehci {
+    type Hc = crate::ehci::Controller<model::Regs, model::Memory, model::Time>;
+    /// The model's threshold of two microframes, a frame, and up to a
+    /// frame more for where in its frame the controller is.
+    const LEAD: usize = 2 + 8 + 8;
+
+    fn start() -> (Self, Self::Hc) {
+        Self::with(headset())
     }
 
     fn sleep(&self, nanos: u64) {
@@ -928,6 +935,89 @@ mod webcam {
         let streaming = webcam.start(&mut hc, &vga).expect("streaming");
         assert_eq!(streaming.alternate.setting, 3);
         assert!(!streaming.enough);
+    }
+
+    #[test]
+    fn a_configuration_past_1024_bytes_is_read_whole() {
+        let mut camera = model::xhci::camera(20_000, 0x400);
+        // Vendor descriptors after the rest, as large cameras have.
+        for _ in 0..10 {
+            camera.configuration.extend_from_slice(&[51, 0xFF]);
+            camera.configuration.extend_from_slice(&[0; 49]);
+        }
+        let total = camera.configuration.len() as u16;
+        camera.configuration[2..4].copy_from_slice(&total.to_le_bytes());
+        let (_bench, mut hc) = Xhci::with(camera);
+        let target = opened(&mut hc);
+        let webcam = Webcam::enumerate(&mut hc, target, 1).expect("a camera");
+        assert_eq!(webcam.camera.alternates().len(), 7);
+    }
+
+    #[test]
+    fn a_failed_start_leaves_nothing_open() {
+        let (bench, mut hc, mut webcam) = board(20_000, 0x400);
+        let vga = webcam.camera.frame(Kind::Mjpeg, 640, 480).expect("640x480");
+        bench.0.borrow_mut().world.devices[0].stall.push((0x01, 11));
+        for _ in 0..5 {
+            // A third of the pool each, were the endpoint left open.
+            assert_eq!(
+                webcam.start(&mut hc, &vga),
+                Err(uvc::Error::Host(Error::Stall))
+            );
+        }
+        bench.0.borrow_mut().world.devices[0].stall.clear();
+        bench.0.borrow_mut().world.devices[0]
+            .video
+            .as_mut()
+            .expect("video")
+            .probe
+            .truncate(20);
+        assert_eq!(webcam.start(&mut hc, &vga), Err(uvc::Error::Probe));
+        bench.0.borrow_mut().world.devices[0]
+            .stall
+            .push((0xA1, 0x81));
+        assert_eq!(
+            webcam.start(&mut hc, &vga),
+            Err(uvc::Error::Host(Error::Stall))
+        );
+        let probe = model::xhci::camera(20_000, 0x400)
+            .video
+            .expect("video")
+            .probe;
+        let mut model = bench.0.borrow_mut();
+        model.world.devices[0].stall.clear();
+        model.world.devices[0].video.as_mut().expect("video").probe = probe;
+        drop(model);
+        assert!(
+            webcam.start(&mut hc, &vga).is_ok(),
+            "nothing was left behind"
+        );
+    }
+
+    #[test]
+    fn a_failed_configuration_releases_the_device() {
+        let mut camera = model::xhci::camera(20_000, 0x400);
+        camera.stall.push((0, 9));
+        let (Xhci(shared), mut hc) = Xhci::with(camera);
+        let target = opened(&mut hc);
+        assert_eq!(
+            Webcam::enumerate(&mut hc, target, 1).map(|_| ()),
+            Err(uvc::Error::Host(Error::Stall))
+        );
+        assert_eq!(shared.borrow().slots_used(), 0, "released");
+    }
+
+    #[test]
+    fn a_controller_without_room_for_any_alternate_has_no_bandwidth() {
+        let (_bench, mut hc) = Ehci::with(model::xhci::camera(20_000, 0x400));
+        let target = opened(&mut hc);
+        let mut webcam = Webcam::enumerate(&mut hc, target, 1).expect("a camera");
+        let vga = webcam.camera.frame(Kind::Mjpeg, 640, 480).expect("640x480");
+        assert_eq!(
+            webcam.start(&mut hc, &vga),
+            Err(uvc::Error::NoBandwidth),
+            "EHCI's 64 bytes"
+        );
     }
 
     #[test]
