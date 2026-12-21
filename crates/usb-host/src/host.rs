@@ -23,7 +23,8 @@
 use crate::Clock;
 use crate::usb::{CONFIGURATION, Configuration, DEVICE, Setup, Speed, is_control_packet};
 
-/// The largest control data stage.
+/// The largest control data stage every controller moves; xHCI moves a
+/// page ([`Host::control_bytes`]).
 pub const CONTROL_BYTES: usize = 1024;
 /// The largest packet an interrupt pipe reads.
 pub const PIPE_BYTES: usize = 64;
@@ -324,8 +325,20 @@ pub trait Host {
     /// # Errors
     ///
     /// What the transfer ended in, or [`Error::TooLong`] for a data stage
-    /// past [`CONTROL_BYTES`].
+    /// past [`Host::control_bytes`].
     fn control(&mut self, target: &Target, setup: &Setup, data: Data<'_>) -> Result<usize, Error>;
+
+    /// The largest control data stage this controller moves: at least
+    /// [`CONTROL_BYTES`].
+    fn control_bytes(&self) -> usize {
+        CONTROL_BYTES
+    }
+
+    /// The largest packet [`Host::open_iso`] takes; 0 without isochronous
+    /// transfers.
+    fn iso_bytes(&self) -> usize {
+        0
+    }
 
     /// Open an interrupt IN pipe to `endpoint` of `target`: its index.
     ///
@@ -583,7 +596,8 @@ pub fn read_configuration<'a, H: Host>(
         .get(..got)
         .and_then(Configuration::total_length)
         .map_or(9, usize::from)
-        .min(config.len());
+        .min(config.len())
+        .min(hc.control_bytes());
     let length = u16::try_from(total).unwrap_or(9);
     let got = hc.control(
         target,

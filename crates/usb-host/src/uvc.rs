@@ -19,7 +19,7 @@
 //!
 //! From the USB Device Class Definition for Video Devices, 1.1 and 1.5.
 
-use crate::host::{self, Data, Endpoint, Host, ISO_BYTES, Target};
+use crate::host::{self, Data, Endpoint, Host, Target};
 use crate::usb::Setup;
 
 const INTERFACE: u8 = 4;
@@ -38,6 +38,9 @@ const VS_FORMAT_UNCOMPRESSED: u8 = 4;
 const VS_FRAME_UNCOMPRESSED: u8 = 5;
 const VS_FORMAT_MJPEG: u8 = 6;
 const VS_FRAME_MJPEG: u8 = 7;
+/// Every format descriptor's subtype: uncompressed, MJPEG, MPEG-2 TS, DV,
+/// frame-based, stream-based, and UVC 1.5's H.264 and VP8 ones.
+const FORMATS: [u8; 9] = [0x04, 0x06, 0x0A, 0x0C, 0x10, 0x12, 0x13, 0x16, 0x17];
 
 /// Class requests to an interface (A.8).
 const CLASS_OUT: u8 = 0x21;
@@ -176,7 +179,6 @@ impl Camera {
             for (to, from) in d.iter_mut().zip(descriptor) {
                 *to = *from;
             }
-            let ours = |number: u8, wanted: Option<u8>| wanted.is_none_or(|n| n == number);
             match (d[1], interface.2) {
                 (INTERFACE, _) => {
                     interface = if length >= 9 && d[5] == VIDEO {
@@ -194,16 +196,17 @@ impl Camera {
                     }
                 }
                 (CS_INTERFACE, VIDEO_CONTROL) if length >= 5 && d[2] == VC_HEADER => {
-                    if ours(interface.0, control) && camera.version == 0 {
+                    if control == Some(interface.0) && camera.version == 0 {
                         camera.version = u16::from_le_bytes([d[3], d[4]]);
                     }
                 }
-                (CS_INTERFACE, VIDEO_STREAMING) if ours(interface.0, streaming) => {
+                (CS_INTERFACE, VIDEO_STREAMING) if streaming == Some(interface.0) => {
                     camera.streaming_descriptor(&d, length, &mut format);
                 }
                 (ENDPOINT, VIDEO_STREAMING)
                     if length >= 7
-                        && ours(interface.0, streaming)
+                        && streaming == Some(interface.0)
+                        && d[2] == camera.endpoint
                         && d[2] & 0x80 != 0
                         && d[3] & 3 == ISOCHRONOUS =>
                 {
@@ -272,6 +275,9 @@ impl Camera {
                     self.frame_count += 1;
                 }
             }
+            // Any other format, or one too short to read: the frames after
+            // it are none of ours.
+            subtype if FORMATS.contains(&subtype) => *format = None,
             _ => {}
         }
     }
@@ -306,7 +312,10 @@ impl Camera {
     #[must_use]
     pub fn alternate_for(&self, payload: u32, largest: usize) -> Option<(Alternate, bool)> {
         let usable = self.alternates().iter().filter(|a| {
-            a.setting != 0 && a.transactions() == 1 && usize::from(a.packet()) <= largest
+            a.setting != 0
+                && a.packet() > 0
+                && a.transactions() == 1
+                && usize::from(a.packet()) <= largest
         });
         let fits = usable
             .clone()
@@ -489,11 +498,10 @@ impl Frames {
         }
     }
 
-    /// The frame being read is missing a packet: one the controller lost.
+    /// A packet was lost: the frame being read, or between frames the
+    /// next one, may be missing it.
     pub fn lost(&mut self) {
-        if self.bytes > 0 {
-            self.error = true;
-        }
+        self.error = true;
     }
 
     /// Read one packet. An empty one carries nothing; one whose header
@@ -541,7 +549,7 @@ impl Frames {
 }
 
 /// The most configuration descriptor [`Webcam::enumerate`] reads.
-const CONFIGURATION_BYTES: usize = 2048;
+const CONFIGURATION_BYTES: usize = 4096;
 
 /// Why [`Webcam`] could not go on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -663,7 +671,7 @@ impl Webcam {
         )?;
         let (alternate, enough) = self
             .camera
-            .alternate_for(probe.max_payload, ISO_BYTES)
+            .alternate_for(probe.max_payload, hc.iso_bytes())
             .ok_or(Error::NoBandwidth)?;
         let endpoint = Endpoint {
             number: self.camera.endpoint & 0x0F,
