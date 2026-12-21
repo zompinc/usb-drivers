@@ -53,6 +53,7 @@ use super::{
     TRB_CONFIGURE_ENDPOINT, TRB_IOC, TRB_SHORT, TRB_TYPE_SHIFT, Trouble,
 };
 use crate::host::{Endpoint, Error, ISO_BYTES, Target};
+use crate::iso::Held;
 use crate::usb::Speed;
 use crate::{Clock, Dma, Registers};
 
@@ -105,11 +106,9 @@ pub(super) struct Iso {
     oldest: usize,
     /// TRBs the controller holds.
     queued: usize,
-    /// IN: the packets read and not yet taken, oldest first: their ring
-    /// index and length.
-    held: [(u16, u16); ISO_HELD],
-    held_head: usize,
-    held_len: usize,
+    /// IN: the packets read and not yet taken: their ring index and
+    /// length.
+    held: Held<ISO_HELD>,
     missed: u32,
 }
 
@@ -128,20 +127,12 @@ impl Iso {
         self.missed = self.missed.saturating_add(1);
     }
 
-    /// Keep the IN packet read into ring index `at` for the reader. When
-    /// every place is taken the oldest goes: late audio is worse than none.
+    /// Keep the IN packet read into ring index `at` for the reader,
+    /// dropping the oldest if every place is taken.
     fn hold(&mut self, at: usize, len: usize) {
-        if self.held_len == ISO_HELD {
-            self.held_head = (self.held_head + 1) % ISO_HELD;
-            self.held_len -= 1;
+        if self.held.push(at, len).is_some() {
             self.miss();
         }
-        let place = (self.held_head + self.held_len) % ISO_HELD;
-        if let Some(entry) = self.held.get_mut(place) {
-            // Both fit: a ring index is under 256, a packet ISO_BYTES.
-            *entry = (at as u16, len as u16);
-        }
-        self.held_len += 1;
     }
 }
 
@@ -238,9 +229,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             length,
             oldest: 0,
             queued: 0,
-            held: [(0, 0); ISO_HELD],
-            held_head: 0,
-            held_len: 0,
+            held: Held::new(),
             missed: 0,
         };
         if inward {
@@ -366,17 +355,15 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
 
     pub(super) fn read_iso(&mut self, index: usize, bytes: &mut [u8]) -> Option<usize> {
         let mut iso = self.isos.get(index).copied().flatten()?;
-        if !iso.inward || iso.held_len == 0 {
+        if !iso.inward {
             return None;
         }
-        let (at, len) = iso.held.get(iso.held_head).copied()?;
-        let len = usize::from(len).min(bytes.len());
-        let buffer = iso.buffer(usize::from(at));
+        let (at, len) = iso.held.pop()?;
+        let len = len.min(bytes.len());
+        let buffer = iso.buffer(at);
         for (offset, byte) in bytes.iter_mut().take(len).enumerate() {
             *byte = self.memory.read8(buffer + offset);
         }
-        iso.held_head = (iso.held_head + 1) % ISO_HELD;
-        iso.held_len -= 1;
         if let Some(entry) = self.isos.get_mut(index) {
             *entry = Some(iso);
         }
