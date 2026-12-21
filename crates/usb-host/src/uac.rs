@@ -390,6 +390,58 @@ mod tests {
         );
     }
 
+    /// The earphones' descriptor with the byte `at` past where `start`
+    /// first is set to `value`.
+    fn patched(start: &[u8], at: usize, value: u8) -> [u8; 648] {
+        let mut bytes = LUDOS;
+        let found = LUDOS
+            .windows(start.len())
+            .position(|window| window == start)
+            .expect("in the descriptor");
+        bytes[found + at] = value;
+        bytes
+    }
+
+    const MICROPHONE_ENDPOINT: [u8; 4] = [7, 5, 0x83, 0x0d];
+    const MICROPHONE_GENERAL: [u8; 4] = [0x10, 0x24, 0x01, 0x05];
+    const MICROPHONE_FORMAT: [u8; 6] = [0x06, 0x24, 0x02, 0x01, 0x02, 0x10];
+    const MICROPHONE_TERMINAL: [u8; 4] = [0x0c, 0x24, 0x03, 0x05];
+
+    fn microphone(bytes: &[u8]) -> Option<Stream> {
+        Headset::parse(bytes).and_then(|headset| headset.microphone)
+    }
+
+    #[test]
+    fn an_interval_past_16_is_not_taken() {
+        assert_eq!(microphone(&patched(&MICROPHONE_ENDPOINT, 6, 40)), None);
+        let stream = Stream {
+            interval: 40,
+            ..microphone(&LUDOS).expect("a microphone")
+        };
+        assert_eq!(stream.frames_per_interval(48_000), u32::MAX, "no overflow");
+    }
+
+    #[test]
+    fn a_feedback_endpoint_is_not_a_microphone() {
+        assert_eq!(microphone(&patched(&MICROPHONE_ENDPOINT, 3, 0x11)), None);
+    }
+
+    #[test]
+    fn a_stream_without_channels_or_two_byte_samples_is_not_taken() {
+        assert_eq!(microphone(&patched(&MICROPHONE_GENERAL, 10, 0)), None);
+        assert_eq!(microphone(&patched(&MICROPHONE_FORMAT, 4, 1)), None);
+        assert_eq!(
+            microphone(&patched(&MICROPHONE_FORMAT, 3, 2)),
+            None,
+            "not type I"
+        );
+    }
+
+    #[test]
+    fn a_stream_without_a_clock_source_is_not_taken() {
+        assert_eq!(microphone(&patched(&MICROPHONE_TERMINAL, 8, 9)), None);
+    }
+
     #[test]
     fn a_microframe_at_48_khz_is_six_frames() {
         let headset = Headset::parse(&LUDOS).expect("audio");
