@@ -18,7 +18,7 @@
 //! From the USB Device Class Definition for Audio Devices, release 2.0.
 
 use crate::host::{self, Data, Endpoint, Host, Target};
-use crate::usb::{CONFIGURATION, Configuration, DEVICE, Setup, is_control_packet};
+use crate::usb::Setup;
 
 /// A request to the device: `bmRequestType`, `bRequest`, `wValue`,
 /// `wIndex`; `wLength` is the data's.
@@ -552,43 +552,13 @@ struct Both {
 /// Address the device and read its configuration: both its streams, then
 /// configured.
 fn configure<H: Host>(hc: &mut H, target: &mut Target, address: u8) -> Result<Both, Error> {
-    let mut start = [0; 8];
-    let _ = hc.control(
-        target,
-        &Setup::get_descriptor(DEVICE, 0, 0, 8),
-        Data::In(&mut start),
-    )?;
-    let max_packet = if is_control_packet(start[7]) {
-        u16::from(start[7])
-    } else {
-        64
-    };
-    hc.assign(target, address, max_packet)?;
     let mut config = [0; CONFIGURATION_BYTES];
-    let got = hc.control(
-        target,
-        &Setup::get_descriptor(CONFIGURATION, 0, 0, 9),
-        Data::In(&mut config[..9]),
-    )?;
-    let total = config
-        .get(..got)
-        .and_then(Configuration::total_length)
-        .map_or(9, usize::from)
-        .min(CONFIGURATION_BYTES);
-    let length = u16::try_from(total).unwrap_or(9);
-    let read = config.get_mut(..total).unwrap_or_default();
-    let got = hc.control(
-        target,
-        &Setup::get_descriptor(CONFIGURATION, 0, 0, length),
-        Data::In(read),
-    )?;
-    let bytes = config.get(..got).unwrap_or_default();
+    let bytes = host::read_configuration(hc, target, address, &mut config)?;
     let headset = Headset::parse(bytes).ok_or(Error::NotEarphones)?;
     let (Some(microphone), Some(earpiece)) = (headset.microphone, headset.earpiece) else {
         return Err(Error::NotEarphones);
     };
-    let value = Configuration::parse(bytes).map_or(1, |c| c.value);
-    let _ = hc.control(target, &Setup::set_configuration(value), Data::None)?;
+    host::set_configuration(hc, target, bytes)?;
     Ok(Both {
         control: headset.control,
         microphone,
