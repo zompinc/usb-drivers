@@ -267,6 +267,9 @@ const fn iso_ed(iso: usize) -> usize {
 /// How long `HostControllerReset` may take: 10 microseconds by the
 /// specification.
 const RESET_PATIENCE: u64 = 20 * MILLISECOND;
+/// Register reads that cover `HostControllerReset`'s 10 microseconds many
+/// times over before the wait for it sleeps.
+const RESET_SPINS: u32 = 10_000;
 /// How long firmware may take to let go of the controller.
 const OWNERSHIP_PATIENCE: u64 = 500 * MILLISECOND;
 /// How long the bus is held in reset before the controller is set up, as
@@ -374,15 +377,16 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         }
         self.write(HC_INTERRUPT_DISABLE, ALL_INTERRUPTS);
         self.take_from_firmware()?;
-        // Laid out first: zeroing the area through an uncached mapping takes
-        // longer than the 2 ms the controller allows after its reset.
-        self.lay_out()?;
         // The bus in reset, as the controller's own reset leaves it
-        // suspended, which a device would have to be woken from.
+        // suspended, which a device would have to be woken from; and the
+        // controller off its lists, which firmware may have left it walking.
         self.write(HC_CONTROL, STATE_RESET);
+        // Laid out before the controller's reset: zeroing the area through
+        // an uncached mapping takes longer than the 2 ms it allows after.
+        self.lay_out()?;
         self.clock.sleep_nanos(BUS_RESET);
         self.write(HC_COMMAND_STATUS, HOST_RESET);
-        if !self.wait_register(HC_COMMAND_STATUS, HOST_RESET, 0, RESET_PATIENCE) {
+        if !self.reset_done() {
             return Err(Error::Unresponsive);
         }
         // From here the controller must be made operational within 2 ms,
@@ -410,6 +414,19 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         }
         self.power_ports();
         Ok(())
+    }
+
+    /// Whether `HostControllerReset` cleared. It takes 10 microseconds, and
+    /// the 2 ms after it are the controller's: it is read back to back
+    /// first, as Linux does, so a clock that sleeps in whole ticks does not
+    /// spend them, and only then waited for.
+    fn reset_done(&mut self) -> bool {
+        for _ in 0..RESET_SPINS {
+            if self.read(HC_COMMAND_STATUS) & HOST_RESET == 0 {
+                return true;
+            }
+        }
+        self.wait_register(HC_COMMAND_STATUS, HOST_RESET, 0, RESET_PATIENCE)
     }
 
     /// Ask firmware's System Management Mode to let go of the controller,
@@ -519,7 +536,11 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     /// Root port `port`, counting from zero.
     #[must_use]
     pub fn root_port(&self, port: u32) -> RootPort {
-        let value = self.read(port_register(port));
+        let value = if port < self.ports {
+            self.read(port_register(port))
+        } else {
+            0
+        };
         RootPort {
             connected: value & PORT_CONNECTED != 0,
             changed: value & PORT_CONNECT_CHANGE != 0,
@@ -529,6 +550,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
 
     /// Clear a root port's change bits.
     pub fn clear_root_changes(&mut self, port: u32) {
+        if port >= self.ports {
+            return;
+        }
         self.write(port_register(port), PORT_CHANGES);
     }
 
@@ -536,7 +560,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     /// device, which is all an OHCI port has.
     pub fn reset_root_port(&mut self, port: u32) -> RootReset {
         let register = port_register(port);
-        if self.read(register) & PORT_CONNECTED == 0 {
+        if port >= self.ports || self.read(register) & PORT_CONNECTED == 0 {
             return RootReset::Gone;
         }
         // The controller times each reset itself, 10 ms; Linux repeats it
@@ -664,6 +688,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         self.memory.barrier();
         self.clock.sleep_nanos(UNLINK_WAIT);
         self.memory.write32(CONTROL_ED + ED_HEAD, tail);
+        // The empty queue seen before the skip is lifted.
+        self.memory.barrier();
         self.memory.write32(CONTROL_ED + ED_CONTROL, control);
         self.memory.barrier();
         Err(Error::Timeout)
@@ -1107,7 +1133,7 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
 
 /// `HcRhPortStatus` of root port `port`.
 const fn port_register(port: u32) -> u32 {
-    HC_RH_PORT_STATUS + 4 * port
+    HC_RH_PORT_STATUS + 4 * (port & PORTS_MASK)
 }
 
 fn frame_number<R: Registers>(registers: &R) -> u16 {
