@@ -12,7 +12,10 @@
 //! `rockchip-run` (through `nusb`) finds it. Linux and macOS need neither,
 //! and Android leaves a vendor interface alone.
 
-use dwc3_device::usb_function::{
+#![no_std]
+#![forbid(unsafe_code)]
+
+use usb_function::{
     Effect, Reply, Setup,
     setup::{DIRECTION_IN, GET_DESCRIPTOR, INTERFACE, RECIPIENT_DEVICE, RECIPIENT_INTERFACE},
 };
@@ -113,6 +116,10 @@ pub const fn interface(number: u8) -> [u8; 9] {
 
 /// Copies `text` as UTF-16 to `bytes` at `at`, with a terminator: where the
 /// next part goes. ASCII only.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a const fn evaluated in a constant: an index out of range fails the build"
+)]
 const fn utf16(bytes: &mut [u8; SET_BYTES], at: usize, text: &str) -> usize {
     let text = text.as_bytes();
     let mut i = 0;
@@ -131,6 +138,10 @@ const fn utf16(bytes: &mut [u8; SET_BYTES], at: usize, text: &str) -> usize {
 /// Never at run time: it is built in a constant, where a part of the wrong
 /// length fails the build.
 #[must_use]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a const fn evaluated in a constant: an index out of range fails the build"
+)]
 #[expect(clippy::cast_possible_truncation, reason = "lengths below 256 bytes")]
 pub const fn descriptor_set(first_interface: u8) -> [u8; SET_BYTES] {
     const fn word(value: usize) -> [u8; 2] {
@@ -216,6 +227,10 @@ pub const SET_WITH_MTP_BYTES: usize = SET_BYTES + 8 + 20;
 ///
 /// Never at run time, as [`descriptor_set`].
 #[must_use]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a const fn evaluated in a constant: an index out of range fails the build"
+)]
 #[expect(clippy::cast_possible_truncation, reason = "lengths below 256 bytes")]
 pub const fn descriptor_set_with_mtp(first_interface: u8, mtp: u8) -> [u8; SET_WITH_MTP_BYTES] {
     let base = descriptor_set(first_interface);
@@ -298,7 +313,9 @@ impl Answer {
     #[must_use]
     pub fn reply(self, setup: &Setup) -> Reply<'static> {
         match self {
-            Self::Bytes(bytes) => Reply::In(&bytes[..bytes.len().min(usize::from(setup.length))]),
+            Self::Bytes(bytes) => {
+                Reply::In(bytes.get(..usize::from(setup.length)).unwrap_or(bytes))
+            }
             Self::HandBack => Reply::Ack(Effect::None),
         }
     }

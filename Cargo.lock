@@ -56,6 +56,13 @@ name = "usb-function"
 version = "0.1.2"
 
 [[package]]
+name = "usb-hand-back"
+version = "0.1.0"
+dependencies = [
+ "usb-function",
+]
+
+[[package]]
 name = "usb-host"
 version = "0.1.0"
 dependencies = [
