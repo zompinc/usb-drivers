@@ -51,11 +51,16 @@ const AUDIO_STREAMING: u8 = 2;
 const INPUT_TERMINAL: u8 = 2;
 const OUTPUT_TERMINAL: u8 = 3;
 const FEATURE_UNIT: u8 = 6;
+const CLOCK_SOURCE: u8 = 0x0A;
 /// Audio streaming descriptor subtypes (A.10).
 const AS_GENERAL: u8 = 1;
 const FORMAT_TYPE: u8 = 2;
 /// The isochronous transfer type, in `bmAttributes`.
 const ISOCHRONOUS: u8 = 1;
+/// An isochronous endpoint's usage: data, rather than feedback.
+const USAGE_DATA: u8 = 0;
+/// `FORMAT_TYPE_I`: samples in frames, one subslot a channel.
+const FORMAT_TYPE_I: u8 = 1;
 
 /// The most entities of the audio control interface kept.
 const MAX_ENTITIES: usize = 16;
@@ -92,7 +97,15 @@ impl Stream {
     #[must_use]
     pub const fn frames_per_interval(&self, rate: u32) -> u32 {
         let interval = if self.interval == 0 { 1 } else { self.interval };
-        rate * (1 << (interval - 1)) / 8000
+        let Some(microframes) = 1_u64.checked_shl(interval as u32 - 1) else {
+            return u32::MAX;
+        };
+        let frames = (rate as u64).saturating_mul(microframes) / 8000;
+        if frames > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            frames as u32
+        }
     }
 
     /// The bytes of one frame.
@@ -137,10 +150,10 @@ impl Headset {
         let mut earpiece = None;
         // The interface being walked: number, alternate, subclass.
         let mut interface = (0, 0, 0);
-        // Its AS_GENERAL and FORMAT_TYPE: terminal link, channels, subslot,
-        // bits.
+        // Its AS_GENERAL and FORMAT_TYPE: terminal link and channels;
+        // format type, subslot and bits.
         let mut general = (0, 0);
-        let mut format = (0, 0);
+        let mut format = (0, 0, 0);
         let mut at = 0;
         while let Some(&length) = bytes.get(at) {
             let length = usize::from(length);
@@ -154,37 +167,16 @@ impl Headset {
                 *to = *from;
             }
             match (d[1], interface.2) {
-                (INTERFACE, _) if length >= 9 => {
-                    interface = (d[2], d[3], if d[5] == AUDIO { d[6] } else { 0 });
+                (INTERFACE, _) => {
+                    interface = interface_of(&d, length);
                     general = (0, 0);
-                    format = (0, 0);
+                    format = (0, 0, 0);
                     if interface.2 == AUDIO_CONTROL && control.is_none() {
                         control = Some(d[2]);
                     }
                 }
-                (CS_INTERFACE, AUDIO_CONTROL) if length >= 5 => {
-                    let entity = match d[2] {
-                        INPUT_TERMINAL if length >= 8 => Some(Entity {
-                            id: d[3],
-                            subtype: d[2],
-                            clock: d[7],
-                            source: 0,
-                        }),
-                        OUTPUT_TERMINAL if length >= 9 => Some(Entity {
-                            id: d[3],
-                            subtype: d[2],
-                            clock: d[8],
-                            source: d[7],
-                        }),
-                        FEATURE_UNIT => Some(Entity {
-                            id: d[3],
-                            subtype: d[2],
-                            clock: 0,
-                            source: d[4],
-                        }),
-                        _ => None,
-                    };
-                    if let Some(entity) = entity
+                (CS_INTERFACE, AUDIO_CONTROL) => {
+                    if let Some(entity) = entity_of(&d, length)
                         && let Some(slot) = entities.get_mut(count)
                     {
                         *slot = entity;
@@ -193,30 +185,23 @@ impl Headset {
                 }
                 (CS_INTERFACE, AUDIO_STREAMING) => match d[2] {
                     AS_GENERAL if length >= 11 => general = (d[3], d[10]),
-                    FORMAT_TYPE if length >= 6 => format = (d[4], d[5]),
+                    FORMAT_TYPE if length >= 6 => format = (d[3], d[4], d[5]),
                     _ => {}
                 },
-                (ENDPOINT, AUDIO_STREAMING) if length >= 7 && d[3] & 3 == ISOCHRONOUS => {
+                (ENDPOINT, AUDIO_STREAMING) => {
                     let entities = entities.get(..count).unwrap_or(&[]);
-                    let stream = Stream {
-                        interface: interface.0,
-                        alternate: interface.1,
-                        endpoint: d[2],
-                        max_packet: u16::from_le_bytes([d[4], d[5]]) & 0x7FF,
-                        interval: d[6],
-                        channels: general.1,
-                        subslot: format.0,
-                        bits: format.1,
-                        clock: clock_of(entities, general.0),
-                        feature_unit: unit_of(entities, general.0, d[2] & 0x80 != 0),
-                    };
-                    let slot = if d[2] & 0x80 != 0 {
-                        &mut microphone
-                    } else {
-                        &mut earpiece
-                    };
-                    if slot.is_none() && stream.bits == 16 {
-                        *slot = Some(stream);
+                    let found = Walked {
+                        interface,
+                        general,
+                        format,
+                    }
+                    .stream(&d, length, entities);
+                    match found {
+                        Some(stream) if stream.endpoint & 0x80 != 0 => {
+                            microphone = microphone.or(found);
+                        }
+                        Some(_) => earpiece = earpiece.or(found),
+                        None => {}
                     }
                 }
                 _ => {}
@@ -235,12 +220,87 @@ impl Headset {
     }
 }
 
-/// The clock source of the terminal a stream links to.
-fn clock_of(entities: &[Entity], terminal: u8) -> u8 {
+/// The interface descriptor's number, alternate setting and audio
+/// subclass. A short one is no interface of ours, so what follows it is not
+/// credited to the one before.
+fn interface_of(d: &[u8; 16], length: usize) -> (u8, u8, u8) {
+    if length < 9 {
+        return (0, 0, 0);
+    }
+    let subclass = if d[5] == AUDIO { d[6] } else { 0 };
+    (d[2], d[3], subclass)
+}
+
+/// An entity of the audio control interface that a stream's path goes
+/// through.
+fn entity_of(d: &[u8; 16], length: usize) -> Option<Entity> {
+    let (clock, source) = match d[2] {
+        INPUT_TERMINAL if length >= 8 => (d[7], 0),
+        OUTPUT_TERMINAL if length >= 9 => (d[8], d[7]),
+        CLOCK_SOURCE if length >= 8 => (0, 0),
+        FEATURE_UNIT if length >= 5 => (0, d[4]),
+        _ => return None,
+    };
+    Some(Entity {
+        id: d[3],
+        subtype: d[2],
+        clock,
+        source,
+    })
+}
+
+/// What the walk knows of the streaming interface an endpoint is in.
+struct Walked {
+    /// Number, alternate setting, subclass.
+    interface: (u8, u8, u8),
+    /// `AS_GENERAL`: terminal link, channels.
+    general: (u8, u8),
+    /// `FORMAT_TYPE`: format type, subslot, bits.
+    format: (u8, u8, u8),
+}
+
+impl Walked {
+    /// The stream endpoint `d` is, if it is an isochronous data endpoint
+    /// of 16-bit samples in two bytes, on a clock source that is there, at
+    /// an interval USB allows.
+    fn stream(&self, d: &[u8; 16], length: usize, entities: &[Entity]) -> Option<Stream> {
+        let data = length >= 7 && d[3] & 3 == ISOCHRONOUS && (d[3] >> 4) & 3 == USAGE_DATA;
+        let (link, channels) = self.general;
+        let (kind, subslot, bits) = self.format;
+        let usable = kind == FORMAT_TYPE_I
+            && bits == 16
+            && subslot == 2
+            && channels > 0
+            && (1..=16).contains(&d[6]);
+        if !data || !usable {
+            return None;
+        }
+        Some(Stream {
+            interface: self.interface.0,
+            alternate: self.interface.1,
+            endpoint: d[2],
+            max_packet: u16::from_le_bytes([d[4], d[5]]) & 0x7FF,
+            interval: d[6],
+            channels,
+            subslot,
+            bits,
+            clock: clock_of(entities, link)?,
+            feature_unit: unit_of(entities, link, d[2] & 0x80 != 0),
+        })
+    }
+}
+
+/// The clock source of the terminal a stream links to, if the
+/// configuration has it.
+fn clock_of(entities: &[Entity], terminal: u8) -> Option<u8> {
+    let clock = entities
+        .iter()
+        .find(|e| e.id == terminal && matches!(e.subtype, INPUT_TERMINAL | OUTPUT_TERMINAL))?
+        .clock;
     entities
         .iter()
-        .find(|e| e.id == terminal && matches!(e.subtype, INPUT_TERMINAL | OUTPUT_TERMINAL))
-        .map_or(0, |e| e.clock)
+        .any(|e| e.id == clock && e.subtype == CLOCK_SOURCE)
+        .then_some(clock)
 }
 
 /// The feature unit on a stream's path: for a microphone, the source of
@@ -251,7 +311,9 @@ fn unit_of(entities: &[Entity], terminal: u8, inward: bool) -> Option<u8> {
         let source = entities.iter().find(|e| e.id == terminal)?.source;
         entities.iter().find(|e| e.id == source)?
     } else {
-        entities.iter().find(|e| e.source == terminal)?
+        entities
+            .iter()
+            .find(|e| e.source == terminal && e.subtype == FEATURE_UNIT)?
     };
     (unit.subtype == FEATURE_UNIT).then_some(unit.id)
 }
