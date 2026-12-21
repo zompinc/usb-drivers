@@ -107,11 +107,12 @@ impl<'a> Identity<'a> {
 #[must_use]
 pub fn send_string(index: u16, text: &str, out: &mut [u8]) -> Option<(Request, usize)> {
     let bytes = text.as_bytes();
-    if bytes.contains(&0) || out.len() <= bytes.len() {
+    if bytes.contains(&0) {
         return None;
     }
-    out[..bytes.len()].copy_from_slice(bytes);
-    out[bytes.len()] = 0;
+    let (text_part, rest) = out.split_at_mut_checked(bytes.len())?;
+    text_part.copy_from_slice(bytes);
+    *rest.first_mut()? = 0;
     Some((
         Request {
             index,
