@@ -154,6 +154,8 @@ const ED_ISOCHRONOUS: u32 = 1 << 15;
 const ED_PACKET_SHIFT: u32 = 16;
 /// `ED_HEAD`: the queue halted on an error.
 const ED_HALTED: u32 = 1 << 0;
+/// `ED_HEAD`: the data toggle the next TD that takes it from the ED uses.
+const ED_TOGGLE_CARRY: u32 = 1 << 1;
 /// The pointer bits of `ED_HEAD` and `ED_TAIL`.
 const ED_POINTER: u32 = !0xF;
 
@@ -898,11 +900,16 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         } else {
             None
         };
-        if head & ED_HALTED != 0 && state.halts <= MAX_HALTS {
-            // The controller leaves a halted ED alone: its head may be
-            // rewritten, the halt and the toggle carry cleared.
-            let next = self.address(pipe_td(pipe, state.oldest)).ok()?;
-            self.memory.write32(ed + ED_HEAD, next);
+        // Every TD the controller retired read, a halted pipe goes on from
+        // where the controller stopped: past the TD that failed, whose own
+        // link the done queue has since taken. The controller leaves a
+        // halted ED alone, so its head may be written, the halt cleared and
+        // the toggle carry kept.
+        let caught_up = state.queued == 0
+            || self.address(pipe_td(pipe, state.oldest)).ok()? == head & ED_POINTER;
+        if head & ED_HALTED != 0 && state.halts <= MAX_HALTS && caught_up {
+            self.memory
+                .write32(ed + ED_HEAD, head & (ED_POINTER | ED_TOGGLE_CARRY));
             self.memory.barrier();
         }
         while state.queued < PIPE_QUEUED && state.halts <= MAX_HALTS {
