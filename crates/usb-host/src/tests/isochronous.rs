@@ -7,7 +7,9 @@ use std::vec;
 use std::vec::Vec;
 
 use super::model::{self, IsoTraffic, xhci::headset};
-use crate::host::{Data, Endpoint, Error, Host, ISO_BYTES, Place, RootReset, Target};
+use crate::host::{
+    Data, Endpoint, Error, Host, ISO_BYTES, ISO_INTERVAL_BYTES, Place, RootReset, Target,
+};
 use crate::uac::{self, Earphones};
 use crate::usb::{DEVICE, Setup, Speed};
 use crate::{Clock, MILLISECOND, Parts};
@@ -188,7 +190,7 @@ fn dry<B: Bench>(bench: &B, endpoint: u8) -> u32 {
 /// Read every packet the microphone has waiting.
 fn read_all(hc: &mut impl Host, iso: usize) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
-    let mut bytes = [0; ISO_BYTES];
+    let mut bytes = [0; ISO_INTERVAL_BYTES];
     while let Some(length) = hc.iso_read(iso, &mut bytes) {
         packets.push(bytes[..length].to_vec());
     }
@@ -679,6 +681,11 @@ mod camera {
         max_packet: 1024,
         interval: 1,
     };
+    /// Three transactions of 1024 bytes a microframe: 3072 bytes.
+    const WIDE: Endpoint = Endpoint {
+        max_packet: 1024 | (2 << 11),
+        ..VIDEO
+    };
 
     /// The model with the camera on root port 0, sending the model's
     /// numbered packets rather than video, and the controller with it
@@ -702,34 +709,49 @@ mod camera {
         packets
     }
 
-    /// Whether `packets` are the model's, one after another, from `first`.
-    fn in_order(packets: &[Vec<u8>], first: usize) -> bool {
+    /// Whether `packets` are the model's, one after another, from `first`,
+    /// each as long as `endpoint` carries in an interval.
+    fn in_order(packets: &[Vec<u8>], first: usize, endpoint: &Endpoint) -> bool {
+        let length = endpoint.bytes() as usize;
         packets
             .iter()
             .enumerate()
-            .all(|(n, bytes)| *bytes == packet(first + n, 1024))
+            .all(|(n, bytes)| *bytes == packet(first + n, length))
     }
 
-    #[test]
-    fn a_1024_byte_endpoint_moves_a_whole_packet_each_microframe() {
+    /// `endpoint` moves a whole interval's bytes each microframe.
+    fn moves_each_microframe(endpoint: &Endpoint) {
         let (bench, mut hc, target) = board();
-        let iso = hc.open_iso(&target, &VIDEO, true).expect("open");
+        let iso = hc.open_iso(&target, endpoint, true).expect("open");
         let packets = reading(&bench, &mut hc, 40, iso);
         assert!(packets.len() >= 39 * 8, "{} packets", packets.len());
-        assert!(in_order(&packets, 0), "every byte of every packet");
+        assert!(
+            in_order(&packets, 0, endpoint),
+            "every byte of every packet"
+        );
         assert_eq!(hc.iso_missed(iso), 0);
         assert_eq!(dry(&bench, 0x82), 0, "never ran dry");
         no_violations(&bench);
     }
 
     #[test]
-    fn a_1024_byte_endpoint_rides_out_5_ms_away() {
+    fn a_1024_byte_endpoint_moves_a_whole_packet_each_microframe() {
+        moves_each_microframe(&VIDEO);
+    }
+
+    #[test]
+    fn a_three_transaction_endpoint_moves_3072_bytes_each_microframe() {
+        moves_each_microframe(&WIDE);
+    }
+
+    /// `endpoint` loses nothing while its reader is away 5 ms.
+    fn rides_out_5_ms_away(endpoint: &Endpoint) {
         let (bench, mut hc, target) = board();
-        let iso = hc.open_iso(&target, &VIDEO, true).expect("open");
+        let iso = hc.open_iso(&target, endpoint, true).expect("open");
         let mut packets = reading(&bench, &mut hc, 2, iso);
         bench.sleep(5 * MILLISECOND);
         packets.extend(reading(&bench, &mut hc, 3, iso));
-        assert!(in_order(&packets, 0), "none lost");
+        assert!(in_order(&packets, 0, endpoint), "none lost");
         assert_eq!(
             packets.len(),
             bench.traffic(0x82).sent,
@@ -740,18 +762,28 @@ mod camera {
     }
 
     #[test]
-    fn a_reader_that_falls_behind_keeps_the_newest_64_packets() {
+    fn a_1024_byte_endpoint_rides_out_5_ms_away() {
+        rides_out_5_ms_away(&VIDEO);
+    }
+
+    #[test]
+    fn a_three_transaction_endpoint_rides_out_5_ms_away() {
+        rides_out_5_ms_away(&WIDE);
+    }
+
+    /// A reader of `endpoint` away 20 ms finds the newest `held` packets.
+    fn falls_behind(endpoint: &Endpoint, held: usize) {
         let (bench, mut hc, target) = board();
-        let iso = hc.open_iso(&target, &VIDEO, true).expect("open");
+        let iso = hc.open_iso(&target, endpoint, true).expect("open");
         milliseconds(&bench, &mut hc, 20);
         let packets = read_all(&mut hc, iso);
-        assert_eq!(packets.len(), 64, "half its 128 slots");
-        // The newest 64 taken off the controller: some it finished after
-        // the last service may not be among them.
+        assert_eq!(packets.len(), held, "half its slots");
+        // The newest taken off the controller: some it finished after the
+        // last service may not be among them.
         let sent = bench.traffic(0x82).sent;
-        let first = (sent - 64 - 8..=sent - 64)
-            .find(|&first| in_order(&packets, first))
-            .expect("64 packets in a row, among the newest");
+        let first = (sent - held - 8..=sent - held)
+            .find(|&first| in_order(&packets, first, endpoint))
+            .expect("packets in a row, among the newest");
         assert_eq!(
             hc.iso_missed(iso) as usize,
             first,
@@ -761,15 +793,25 @@ mod camera {
     }
 
     #[test]
+    fn a_reader_that_falls_behind_keeps_the_newest_128_packets() {
+        falls_behind(&VIDEO, 128);
+    }
+
+    #[test]
+    fn a_reader_of_three_transactions_that_falls_behind_keeps_the_newest_64() {
+        falls_behind(&WIDE, 64);
+    }
+
+    #[test]
     fn endpoints_past_the_pool_are_refused_and_give_their_pages_back() {
         let (_bench, mut hc, target) = board();
         let first = hc
-            .open_iso(&target, &VIDEO, true)
-            .expect("a third of the pool");
-        let other = |number| Endpoint { number, ..VIDEO };
+            .open_iso(&target, &WIDE, true)
+            .expect("two fifths of the pool");
+        let other = |number| Endpoint { number, ..WIDE };
         let second = hc
             .open_iso(&target, &other(3), true)
-            .expect("another third");
+            .expect("another two fifths");
         assert_eq!(hc.open_iso(&target, &other(4), true), Err(Error::Memory));
         let small = Endpoint {
             number: 5,
@@ -813,7 +855,7 @@ mod camera {
             "still a packet a microframe: {}",
             later.len()
         );
-        assert!(in_order(&packets, 0), "no stale packet");
+        assert!(in_order(&packets, 0, &VIDEO), "no stale packet");
         assert_eq!(hc.iso_missed(iso), 100);
         no_violations(&bench);
     }
@@ -832,19 +874,31 @@ mod camera {
             "still a packet a microframe: {}",
             later.len()
         );
-        assert!(in_order(&packets, 0), "no stale packet");
+        assert!(in_order(&packets, 0, &VIDEO), "no stale packet");
         assert_eq!(hc.iso_missed(iso), 10);
         no_violations(&bench);
     }
 
     #[test]
-    fn packets_past_1024_bytes_are_refused() {
-        let (_bench, mut hc, target) = board();
-        let endpoint = Endpoint {
-            max_packet: 1025,
-            ..VIDEO
-        };
-        assert_eq!(hc.open_iso(&target, &endpoint, true), Err(Error::TooLong));
+    fn packets_past_1024_bytes_or_three_transactions_are_refused() {
+        let (_bench, mut hc, mut target) = board();
+        for max_packet in [1025, 1024 | (3 << 11), 64 | (3 << 11)] {
+            let endpoint = Endpoint {
+                max_packet,
+                ..VIDEO
+            };
+            assert_eq!(
+                hc.open_iso(&target, &endpoint, true),
+                Err(Error::TooLong),
+                "{max_packet:#x}"
+            );
+        }
+        target.speed = Speed::Full;
+        assert_eq!(
+            hc.open_iso(&target, &WIDE, true),
+            Err(Error::TooLong),
+            "several transactions only at high speed"
+        );
     }
 }
 
@@ -929,11 +983,38 @@ mod webcam {
     }
 
     #[test]
-    fn a_camera_asking_for_more_than_a_transaction_gets_the_largest() {
-        let (_bench, mut hc, mut webcam) = board(20_000, 3 * 1024);
+    fn a_camera_asking_for_three_transactions_streams_whole_frames() {
+        let (bench, mut hc, mut webcam) = board(300_000, 3 * 1024);
+        let hd = webcam.camera.frame(Kind::Mjpeg, 1920, 1080).expect("1080p");
+        let streaming = webcam.start(&mut hc, &hd).expect("streaming");
+        assert_eq!(streaming.alternate.setting, 7, "3 x 1024 bytes");
+        assert!(streaming.enough);
+        let mut frames = Frames::new();
+        let mut ended = Vec::new();
+        for _ in 0..200 {
+            milliseconds(&bench, &mut hc, 1);
+            for packet in read_all(&mut hc, streaming.iso) {
+                let payload = frames.push(&packet);
+                ended.extend(payload.before);
+                ended.extend(payload.ended);
+            }
+        }
+        assert!(ended.len() >= 15, "{} frames", ended.len());
+        assert!(ended.iter().all(|e| *e
+            == uvc::Ended {
+                bytes: 300_000,
+                error: false
+            }));
+        assert_eq!(hc.iso_missed(streaming.iso), 0);
+        no_violations(&bench);
+    }
+
+    #[test]
+    fn a_camera_asking_for_more_than_three_transactions_gets_the_largest() {
+        let (_bench, mut hc, mut webcam) = board(20_000, 4000);
         let vga = webcam.camera.frame(Kind::Mjpeg, 640, 480).expect("640x480");
         let streaming = webcam.start(&mut hc, &vga).expect("streaming");
-        assert_eq!(streaming.alternate.setting, 3);
+        assert_eq!(streaming.alternate.setting, 7);
         assert!(!streaming.enough);
     }
 

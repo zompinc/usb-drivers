@@ -32,9 +32,14 @@ pub const PIPE_BYTES: usize = 64;
 /// endpoint's packet, or several full-speed ones.
 pub const STREAM_BYTES: usize = 512;
 /// The largest packet an isochronous endpoint moves on xHCI: a high-speed
-/// endpoint's one transaction a microframe, as a camera's. EHCI's limit
+/// endpoint's transaction, up to three of them a microframe
+/// ([`ISO_INTERVAL_BYTES`]), as a camera's. EHCI's limit
 /// (`ehci::ISO_BYTES`) and OHCI's (`ohci::ISO_BYTES`) are their own.
 pub const ISO_BYTES: usize = 1024;
+/// The most an isochronous IN packet holds on xHCI: a high-speed
+/// endpoint's three transactions a microframe of [`ISO_BYTES`] each, which
+/// [`Host::iso_read`] gives as one packet.
+pub const ISO_INTERVAL_BYTES: usize = 3 * ISO_BYTES;
 
 /// Why the controller would not come up, or a transfer failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -121,10 +126,32 @@ pub struct Place {
 pub struct Endpoint {
     /// Its number, without the direction bit.
     pub number: u8,
-    /// The largest packet it sends.
+    /// `wMaxPacketSize`, as its descriptor gives it: the largest packet in
+    /// bits 10:0 and, on a high-speed periodic endpoint, the transactions
+    /// a microframe past the first in bits 12:11.
     pub max_packet: u16,
     /// `bInterval`, as its descriptor gives it.
     pub interval: u8,
+}
+
+impl Endpoint {
+    /// The bytes of one packet.
+    #[must_use]
+    pub const fn packet(&self) -> u16 {
+        self.max_packet & 0x7FF
+    }
+
+    /// Transactions a (micro)frame: 1 to 3, or 4 for the reserved value.
+    #[must_use]
+    pub const fn transactions(&self) -> u16 {
+        1 + ((self.max_packet >> 11) & 3)
+    }
+
+    /// The most bytes an interval carries.
+    #[must_use]
+    pub const fn bytes(&self) -> u32 {
+        self.packet() as u32 * self.transactions() as u32
+    }
 }
 
 /// A data stage.
@@ -340,6 +367,12 @@ pub trait Host {
         0
     }
 
+    /// The most transactions a microframe [`Host::open_iso`] takes on a
+    /// high-speed endpoint.
+    fn iso_transactions(&self) -> u16 {
+        1
+    }
+
     /// Open an interrupt IN pipe to `endpoint` of `target`: its index.
     ///
     /// # Errors
@@ -539,7 +572,9 @@ pub trait Host {
     /// The oldest packet isochronous IN endpoint `iso` received and nobody
     /// read, copied into `bytes`: its length, or `None` if none waits.
     /// Only what [`Host::service`] or a wait took off the controller is
-    /// here.
+    /// here. A packet longer than `bytes` is cut short: an endpoint of
+    /// several transactions a microframe needs room for all of them
+    /// ([`Endpoint::bytes`]).
     fn iso_read(&mut self, iso: usize, bytes: &mut [u8]) -> Option<usize> {
         let _ = (iso, bytes);
         None
