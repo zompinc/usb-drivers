@@ -56,6 +56,8 @@ pub mod ehci;
 pub mod hid;
 pub mod host;
 pub mod hub;
+#[cfg(feature = "ohci")]
+pub mod ohci;
 pub mod report;
 #[cfg(feature = "storage")]
 pub mod storage;

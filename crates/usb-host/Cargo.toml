@@ -21,13 +21,16 @@ bus = ["ehci", "hid", "storage", "dep:ferrix-usbif"]
 hid = ["dep:ferrix-inputctl", "dep:ferrix-linux-abi"]
 # EHCI, the USB 2 host controller before xHCI.
 ehci = []
+# OHCI, the full- and low-speed controller beside an EHCI, with
+# isochronous endpoints.
+ohci = []
 # A disk over the bulk-only transport.
 storage = []
 
 [dev-dependencies]
 # The tests drive the whole crate, so they turn every feature on: a crate's
 # dev-dependency on itself adds features to its test build only.
-usb-host = { path = ".", features = ["bus"] }
+usb-host = { path = ".", features = ["bus", "ohci"] }
 ferrix-native-abi = { workspace = true }
 ferrix-usb-serial = { workspace = true }
 
