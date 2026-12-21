@@ -27,7 +27,7 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
-use super::{Device, Fence, IsoTraffic, Model};
+use super::{Bench, Device, Fence, IsoTraffic, Model};
 use crate::usb::Speed;
 use crate::{Clock, Dma, MILLISECOND, Registers};
 use std::cell::RefCell;
@@ -1636,6 +1636,18 @@ impl Xhci {
         let at = self.offset(address);
         self.fence.wrote(at);
         self.memory[at] = value;
+    }
+}
+
+impl Bench for Xhci {
+    fn add(&mut self, device: Device) -> usize {
+        Xhci::add(self, device)
+    }
+    fn plug_root(&mut self, port: usize, device: usize) {
+        Xhci::plug_root(self, port, device);
+    }
+    fn plug(&mut self, hub: usize, port: usize, device: usize) {
+        Xhci::plug(self, hub, port, device);
     }
 }
 

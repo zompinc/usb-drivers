@@ -1277,17 +1277,80 @@ fn device(
 
 /// The USB2514B, as U-Boot's `usb info` shows it on the board.
 pub(super) fn usb2514b() -> Device {
+    hub(Speed::High, 0x0424, 0x2514, 0x0BB3)
+}
+
+/// A hub of four ports at `speed`, with its status-change endpoint.
+pub(super) fn hub(speed: Speed, vendor: u16, product: u16, release: u16) -> Device {
     let configuration = vec![
         9, 2, 25, 0, 1, 1, 0, 0xE0, 1, 9, 4, 0, 0, 1, 9, 0, 1, 0, 7, 5, 0x81, 3, 1, 0, 12,
     ];
+    let max_packet = if speed == Speed::High { 64 } else { 8 };
     let mut hub = device(
-        Speed::High,
-        device_descriptor(9, 64, 0x0424, 0x2514, 0x0BB3),
+        speed,
+        device_descriptor(9, max_packet, vendor, product, release),
         configuration,
         &[],
     );
     hub.hub = Some(vec![HubPort::default(); 4]);
     hub
+}
+
+/// Where devices are plugged, on any of the models.
+pub(super) trait Bench {
+    /// Add `device`, plugged in nowhere: its index.
+    fn add(&mut self, device: Device) -> usize;
+    /// Plug `device` into root port `port`.
+    fn plug_root(&mut self, port: usize, device: usize);
+    /// Plug `device` into port `port` (from one) of the hub `hub`.
+    fn plug(&mut self, hub: usize, port: usize, device: usize);
+}
+
+impl Bench for Model {
+    fn add(&mut self, device: Device) -> usize {
+        Model::add(self, device)
+    }
+    fn plug_root(&mut self, port: usize, device: usize) {
+        Model::plug_root(self, port, device);
+    }
+    fn plug(&mut self, hub: usize, port: usize, device: usize) {
+        Model::plug(self, hub, port, device);
+    }
+}
+
+/// A dock three hubs deep, as Windows saw a Melelink one: a VIA hub on
+/// the root port with a Terminus hub on its port 2 and a second VIA hub on
+/// its port 3, and another Terminus hub on that one's port 3. The keyboard
+/// is on the first Terminus hub's port 1, the mouse on the second's port 2.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Dock {
+    pub(super) top: usize,
+    pub(super) terminus: usize,
+    pub(super) via: usize,
+    pub(super) inner: usize,
+    pub(super) keyboard: usize,
+    pub(super) mouse: usize,
+}
+
+impl Dock {
+    /// The dock plugged into root port `root` of `bench`.
+    pub(super) fn plug(bench: &mut impl Bench, root: usize) -> Dock {
+        let dock = Dock {
+            top: bench.add(hub(Speed::High, 0x2109, 0x2824, 0x0001)),
+            terminus: bench.add(hub(Speed::High, 0x1A40, 0x0801, 0x0100)),
+            via: bench.add(hub(Speed::High, 0x2109, 0x2817, 0x0001)),
+            inner: bench.add(hub(Speed::High, 0x1A40, 0x0801, 0x0100)),
+            keyboard: bench.add(sem_keyboard()),
+            mouse: bench.add(g502()),
+        };
+        bench.plug_root(root, dock.top);
+        bench.plug(dock.top, 2, dock.terminus);
+        bench.plug(dock.top, 3, dock.via);
+        bench.plug(dock.via, 3, dock.inner);
+        bench.plug(dock.terminus, 1, dock.keyboard);
+        bench.plug(dock.inner, 2, dock.mouse);
+        dock
+    }
 }
 
 /// The Logitech G502, at full speed: a boot mouse and a second HID
