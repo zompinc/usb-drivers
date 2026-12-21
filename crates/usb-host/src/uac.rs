@@ -385,11 +385,12 @@ pub const fn set_mute(control: u8, unit: u8) -> Request {
 /// `SET_INTERFACE`, no data.
 #[must_use]
 pub const fn set_interface(interface: u8, alternate: u8) -> Request {
+    let setup = Setup::set_interface(interface, alternate);
     Request {
-        request_type: 0x01,
-        request: 11,
-        value: alternate as u16,
-        index: interface as u16,
+        request_type: setup.request_type,
+        request: setup.request,
+        value: setup.value,
+        index: setup.index,
     }
 }
 

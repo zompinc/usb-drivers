@@ -64,6 +64,8 @@ pub const SET_ADDRESS: u8 = 5;
 pub const GET_DESCRIPTOR: u8 = 6;
 /// `SET_CONFIGURATION`.
 pub const SET_CONFIGURATION: u8 = 9;
+/// `SET_INTERFACE`.
+pub const SET_INTERFACE: u8 = 11;
 /// HID's `SET_IDLE`.
 pub const SET_IDLE: u8 = 0x0A;
 /// HID's `SET_PROTOCOL`.
@@ -176,6 +178,18 @@ impl Setup {
             request: SET_CONFIGURATION,
             value: value as u16,
             index: 0,
+            length: 0,
+        }
+    }
+
+    /// `SET_INTERFACE`: alternate setting `alternate` of `interface`.
+    #[must_use]
+    pub const fn set_interface(interface: u8, alternate: u8) -> Setup {
+        Setup {
+            request_type: 0x01,
+            request: SET_INTERFACE,
+            value: alternate as u16,
+            index: interface as u16,
             length: 0,
         }
     }
