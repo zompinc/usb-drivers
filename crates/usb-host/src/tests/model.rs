@@ -11,7 +11,7 @@
 //! speed other than the device's.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::format;
 use std::rc::Rc;
 use std::string::String;
@@ -26,9 +26,28 @@ pub(super) mod ftdi;
 pub(super) mod ohci;
 pub(super) mod xhci;
 
-/// Where each page of the area is, as the controller sees it: scattered
+/// Pages of the area.
+const PAGES: usize = AREA_BYTES / 4096;
+
+/// Where page `page` of the area is, as the controller sees it: scattered
 /// and out of order, as a pin of single frames gives them.
-pub(super) const PAGES: [u32; 4] = [0x4003_0000, 0x4001_0000, 0x4007_0000, 0x4000_2000];
+const fn page_address(page: usize) -> u32 {
+    0x4000_0000 + ((page * 11 + 3) % PAGES) as u32 * 0x1000
+}
+
+/// An isochronous endpoint's traffic.
+#[derive(Clone, Debug, Default)]
+pub(in crate::tests) struct IsoTraffic {
+    /// OUT: every packet received, in order.
+    pub(in crate::tests) received: Vec<Vec<u8>>,
+    /// IN: how many packets were sent; packet `n` is `n`, then bytes
+    /// counting from it.
+    pub(in crate::tests) sent: usize,
+    /// Intervals that came with nothing queued, after the first packet.
+    pub(in crate::tests) dry: u32,
+    /// The microframe of the last packet moved.
+    last: Option<u64>,
+}
 
 const CAPLENGTH: u32 = 0x10;
 const OP: u32 = CAPLENGTH;
@@ -111,6 +130,13 @@ pub(super) struct Model {
     pub(super) wedged: bool,
     /// Every split interrupt pipe's queue head, hub and start mask seen.
     split_starts: Vec<(u32, u8, u32)>,
+    /// Isochronous traffic, by device and endpoint address.
+    pub(super) iso: BTreeMap<(usize, u8), IsoTraffic>,
+    /// IN packets come this short of what was asked.
+    pub(super) iso_short: usize,
+    /// The microframe each word last written with bit 31 set (an iTD
+    /// transaction's Active) was written in, by offset.
+    activated: BTreeMap<usize, u64>,
 }
 
 pub(super) type Shared = Rc<RefCell<Model>>;
@@ -133,6 +159,9 @@ impl Model {
             async_runs: 0,
             wedged: false,
             split_starts: Vec::new(),
+            iso: BTreeMap::new(),
+            iso_short: 0,
+            activated: BTreeMap::new(),
         }))
     }
 
@@ -194,6 +223,7 @@ impl Model {
                 0x04 => self.sts,
                 0x08 => self.intr,
                 0x14 => self.periodic_base,
+                0x0C => self.frindex(),
                 0x18 => self.async_addr,
                 0x40 => self.configflag,
                 0x44 => self.portsc(0),
@@ -201,6 +231,12 @@ impl Model {
                 _ => 0,
             },
         }
+    }
+
+    /// The microframe the controller is in: the first of the frame after
+    /// the last one run.
+    fn frindex(&self) -> u32 {
+        ((self.frame + 1) * 8) as u32 & 0x3FFF
     }
 
     fn portsc(&self, port: usize) -> u32 {
@@ -317,13 +353,32 @@ impl Model {
         if self.sts & (1 << 14) != 0 {
             let entry = self.read32(self.periodic_base + 4 * (self.frame as u32 % 1024));
             let mut link = entry;
+            let mut seen_qh = false;
             for _ in 0..64 {
                 if link & 1 != 0 {
                     break;
                 }
-                let qh = link & !0x1F;
-                self.run_qh(qh, true);
-                link = self.read32(qh);
+                let next = link & !0x1F;
+                match (link >> 1) & 3 {
+                    0 if seen_qh => {
+                        self.violation(format!("an iTD {next:#x} after a queue head"));
+                        break;
+                    }
+                    0 => self.run_itd(next),
+                    1 => {
+                        seen_qh = true;
+                        self.run_qh(next, true);
+                    }
+                    kind => {
+                        self.violation(format!("a periodic link of type {kind}"));
+                        break;
+                    }
+                }
+                link = self.read32(next);
+            }
+            self.end_iso_frame();
+            if self.frame.is_multiple_of(64) {
+                self.check_frame_list();
             }
         }
         if self.sts & (1 << 15) != 0 {
@@ -335,6 +390,139 @@ impl Model {
                 if qh == start {
                     break;
                 }
+            }
+        }
+    }
+
+    fn violation(&mut self, text: String) {
+        self.violations.push(text);
+    }
+
+    /// Run an iTD's active transactions, a microframe each, against its
+    /// device's isochronous endpoint.
+    fn run_itd(&mut self, itd: u32) {
+        let page = |model: &Self, page: u32| model.read32(itd + 36 + 4 * page);
+        let address = (page(self, 0) & 0x7F) as u8;
+        let number = ((page(self, 0) >> 8) & 0xF) as u8;
+        let inward = page(self, 1) & (1 << 11) != 0;
+        let max_packet = (page(self, 1) & 0x7FF) as usize;
+        let endpoint = number | if inward { 0x80 } else { 0 };
+        if page(self, 2) & 3 != 1 {
+            self.violation(format!("iTD {itd:#x}: not one transaction a microframe"));
+        }
+        for microframe in 0..8 {
+            let word = itd + 4 + 4 * microframe;
+            let transaction = self.read32(word);
+            if transaction & (1 << 31) == 0 {
+                continue;
+            }
+            let length = ((transaction >> 16) & 0xFFF) as usize;
+            let select = (transaction >> 12) & 7;
+            let offset = transaction & 0xFFF;
+            let Some(device) = self.find(address) else {
+                // Nobody answers.
+                self.write32(word, (transaction & !(1 << 31)) | (1 << 28));
+                continue;
+            };
+            let declared = self.iso_endpoint(device, endpoint);
+            if self.devices[device].speed != Speed::High || declared.is_none() {
+                self.violation(format!(
+                    "iTD {itd:#x} for endpoint {endpoint:#x} of {address}"
+                ));
+            }
+            if declared.is_some_and(|size| size < max_packet) || length > max_packet {
+                self.violation(format!("iTD {itd:#x}: {length} bytes of {max_packet}"));
+            }
+            if select > 6 || offset as usize + length > 4096 {
+                self.violation(format!("iTD {itd:#x}: page {select} offset {offset:#x}"));
+            }
+            let base = (page(self, select.min(6)) & !0xFFF) + offset;
+            let at = self.frame * 8 + u64::from(microframe);
+            // HCCPARAMS's threshold: two microframes the controller may
+            // have read ahead of the one it is in.
+            if let Some(&written) = self.activated.get(&Self::offset(word))
+                && at < written + 2
+            {
+                self.violation(format!(
+                    "iTD {itd:#x}: a transaction for microframe {at} made active in {written}"
+                ));
+            }
+            let short = self.iso_short;
+            let traffic = self.iso.entry((device, endpoint)).or_default();
+            if traffic.last.is_some_and(|last| last + 1 != at) {
+                traffic.dry += 1;
+            }
+            traffic.last = Some(at);
+            let n = traffic.sent;
+            let moved = if inward {
+                traffic.sent += 1;
+                let moved = length.saturating_sub(short);
+                for i in 0..moved {
+                    self.write8(base + i as u32, ((n + i) % 251) as u8);
+                }
+                moved
+            } else {
+                let bytes = (0..length as u32).map(|i| self.read8(base + i)).collect();
+                if let Some(traffic) = self.iso.get_mut(&(device, endpoint)) {
+                    traffic.received.push(bytes);
+                }
+                length
+            };
+            self.write32(
+                word,
+                (transaction & !(1 << 31) & !(0xFFF << 16)) | ((moved as u32) << 16),
+            );
+        }
+    }
+
+    /// The `wMaxPacketSize` of isochronous endpoint `endpoint` of `device`,
+    /// if its configuration has one.
+    fn iso_endpoint(&self, device: usize, endpoint: u8) -> Option<usize> {
+        let bytes = &self.devices[device].configuration;
+        let mut at = 0;
+        while at + 7 <= bytes.len() {
+            let length = usize::from(bytes[at]).max(1);
+            if bytes[at + 1] == 5 && bytes[at + 2] == endpoint && bytes[at + 3] & 3 == 1 {
+                return Some(usize::from(u16::from_le_bytes([
+                    bytes[at + 4],
+                    bytes[at + 5],
+                ])));
+            }
+            at += length;
+        }
+        None
+    }
+
+    /// At the end of a frame: a stream whose last microframe had nothing
+    /// ran dry.
+    fn end_iso_frame(&mut self) {
+        let last = self.frame * 8 + 7;
+        for traffic in self.iso.values_mut() {
+            if traffic.last.is_some_and(|at| at < last) {
+                traffic.dry += 1;
+                traffic.last = None;
+            }
+        }
+    }
+
+    /// No iTD is in two frames' entries, and every entry ends at a queue
+    /// head.
+    fn check_frame_list(&mut self) {
+        let mut seen = BTreeSet::new();
+        for entry in 0..1024 {
+            let mut link = self.read32(self.periodic_base + 4 * entry);
+            for _ in 0..64 {
+                if link & 1 != 0 || (link >> 1) & 3 != 0 {
+                    break;
+                }
+                let itd = link & !0x1F;
+                if !seen.insert(itd) {
+                    self.violation(format!("iTD {itd:#x} in two frames, one of them {entry}"));
+                }
+                link = self.read32(itd);
+            }
+            if link & 1 != 0 || (link >> 1) & 3 != 1 {
+                self.violation(format!("frame {entry} ends at {link:#x}, not a queue head"));
             }
         }
     }
@@ -756,9 +944,8 @@ impl Model {
     // -----------------------------------------------------------------------
 
     fn offset(address: u32) -> usize {
-        let page = PAGES
-            .iter()
-            .position(|&base| base == address & !0xFFF)
+        let page = (0..PAGES)
+            .find(|&page| page_address(page) == address & !0xFFF)
             .unwrap_or_else(|| panic!("the controller reached {address:#x}, outside the area"));
         page * 4096 + (address & 0xFFF) as usize
     }
@@ -821,7 +1008,14 @@ impl Dma for Memory {
     }
     fn write32(&mut self, offset: usize, value: u32) {
         assert_eq!(offset % 4, 0, "an aligned word");
-        self.0.borrow_mut().memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        let mut model = self.0.borrow_mut();
+        model.memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        if value & (1 << 31) == 0 {
+            let _ = model.activated.remove(&offset);
+        } else {
+            let now = (model.frame + 1) * 8;
+            let _ = model.activated.insert(offset, now);
+        }
     }
     fn read8(&self, offset: usize) -> u8 {
         self.0.borrow().memory[offset]
@@ -830,8 +1024,7 @@ impl Dma for Memory {
         self.0.borrow_mut().memory[offset] = value;
     }
     fn device_address(&self, offset: usize) -> Option<u32> {
-        let page = PAGES.get(offset / 4096)?;
-        Some(page + (offset % 4096) as u32)
+        (offset < AREA_BYTES).then(|| page_address(offset / 4096) + (offset % 4096) as u32)
     }
     fn barrier(&self) {}
 }
