@@ -498,9 +498,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             return false;
         };
         let start = buffer(iso, slot);
-        for (at, &byte) in packet.iter().enumerate() {
-            self.memory.write8(start + at, byte);
-        }
+        self.memory.write_bytes(start, packet);
         if self
             .queue_packet(iso, &mut state, slot, packet.len())
             .is_err()
@@ -547,9 +545,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let (slot, length) = state.held.pop()?;
         let start = buffer(iso, slot);
         let length = length.min(bytes.len());
-        for (at, place) in bytes.iter_mut().enumerate().take(length) {
-            *place = self.memory.read8(start + at);
-        }
+        self.memory
+            .read_bytes(start, crate::head_mut(bytes, length));
         state.pool.give(slot);
         self.top_up(iso, &mut state);
         if let Some(place) = self.isos.get_mut(iso) {

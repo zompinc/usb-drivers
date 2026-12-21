@@ -331,9 +331,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         }
         let (length, extra) = match packet {
             Some(bytes) => {
-                for (at, &byte) in bytes.iter().enumerate() {
-                    self.memory.write8(buffer + at, byte);
-                }
+                self.memory.write_bytes(buffer, bytes);
                 (bytes.len(), 0)
             }
             // Interrupt on a short packet too: it ends the TD the same way.
@@ -490,9 +488,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let (slot, len) = iso.held.pop()?;
         let len = len.min(bytes.len());
         let buffer = iso.buffer(slot);
-        for (offset, byte) in bytes.iter_mut().take(len).enumerate() {
-            *byte = self.memory.read8(buffer + offset);
-        }
+        self.memory.read_bytes(buffer, crate::head_mut(bytes, len));
         iso.used.give(slot);
         if let Some(entry) = self.isos.get_mut(index) {
             *entry = Some(iso);
