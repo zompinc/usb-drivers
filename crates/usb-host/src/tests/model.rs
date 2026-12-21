@@ -23,6 +23,7 @@ use crate::usb::Speed;
 use crate::{Clock, Dma, MILLISECOND, Registers};
 
 pub(super) mod ftdi;
+pub(super) mod ohci;
 pub(super) mod xhci;
 
 /// Where each page of the area is, as the controller sees it: scattered

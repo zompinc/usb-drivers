@@ -372,6 +372,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         }
         self.write(HC_INTERRUPT_DISABLE, ALL_INTERRUPTS);
         self.take_from_firmware()?;
+        // Laid out first: zeroing the area through an uncached mapping takes
+        // longer than the 2 ms the controller allows after its reset.
+        self.lay_out()?;
         // The bus in reset, as the controller's own reset leaves it
         // suspended, which a device would have to be woken from.
         self.write(HC_CONTROL, STATE_RESET);
@@ -382,7 +385,6 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         }
         // From here the controller must be made operational within 2 ms,
         // or it suspends itself: nothing below waits.
-        self.lay_out()?;
         let hcca = self.address(HCCA)?;
         let control = self.address(CONTROL_ED)?;
         self.write(HC_HCCA, hcca);

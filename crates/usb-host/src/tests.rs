@@ -5,6 +5,7 @@ mod absolute;
 mod bus;
 mod isochronous;
 mod model;
+mod ohci;
 mod parsing;
 mod serial;
 mod xhci;
