@@ -1,7 +1,6 @@
 //! The OHCI driver against its model: bring-up, root ports, control
 //! transfers, interrupt pipes, and a full-speed headset's isochronous
-//! streams, a packet a frame each way, as the call recorder moves them on
-//! the Orange Pi.
+//! streams, a packet a frame each way.
 
 use std::vec::Vec;
 

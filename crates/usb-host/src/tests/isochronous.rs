@@ -1,6 +1,6 @@
 //! Isochronous endpoints on the xHCI and EHCI models: a headset's
-//! microphone and earpiece, a packet each microframe each way, as the call
-//! recorder moves them. Every test runs on both.
+//! microphone and earpiece, a packet each microframe each way. Every test
+//! runs on both.
 
 use std::string::String;
 use std::vec;
