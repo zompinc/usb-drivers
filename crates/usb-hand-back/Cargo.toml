@@ -1,0 +1,14 @@
+[package]
+name = "usb-hand-back"
+description = "A vendor interface a PC sends a program back to its loader through, with the Microsoft OS 2.0 descriptors that bind WinUSB to it on Windows, for any controller"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license.workspace = true
+publish = false
+
+[dependencies]
+usb-function = { workspace = true }
+
+[lints]
+workspace = true
