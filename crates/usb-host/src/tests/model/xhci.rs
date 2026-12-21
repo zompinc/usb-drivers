@@ -27,7 +27,7 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
-use super::{Device, IsoTraffic, Model};
+use super::{Device, Fence, IsoTraffic, Model};
 use crate::usb::Speed;
 use crate::{Clock, Dma, MILLISECOND, Registers};
 use std::cell::RefCell;
@@ -167,6 +167,8 @@ pub(in crate::tests) struct Xhci {
     /// FTDI chips' far sides.
     pub(in crate::tests) serials: Vec<super::ftdi::Serial>,
     pub(in crate::tests) violations: Vec<String>,
+    /// Whether the driver orders its reads after a completion.
+    fence: Fence,
     /// Every command's type, in order.
     pub(in crate::tests) commands: Vec<u32>,
     /// Every `CLEAR_FEATURE(ENDPOINT_HALT)` a device received: the device
@@ -248,6 +250,7 @@ impl Xhci {
             disks: Vec::new(),
             serials: Vec::new(),
             violations: Vec::new(),
+            fence: Fence::new(AREA_PAGES * 4096),
             commands: Vec::new(),
             cleared_halts: Vec::new(),
             mute: false,
@@ -635,6 +638,8 @@ impl Xhci {
         self.write64(at, parameter);
         self.write32(at + 8, status);
         self.write32(at + 12, (control & !1) | u32::from(self.event_cycle));
+        let control = self.offset(at + 12);
+        self.fence.finish(control);
         self.event_index += 1;
         if self.event_index == size {
             self.event_index = 0;
@@ -1614,6 +1619,7 @@ impl Xhci {
 
     fn write32(&mut self, address: u64, value: u32) {
         let at = self.offset(address);
+        self.fence.wrote(at);
         self.memory[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
 
@@ -1628,6 +1634,7 @@ impl Xhci {
 
     fn write8(&mut self, address: u64, value: u8) {
         let at = self.offset(address);
+        self.fence.wrote(at);
         self.memory[at] = value;
     }
 }
@@ -1670,7 +1677,8 @@ impl Dma for Memory {
     }
     fn read32(&self, offset: usize) -> u32 {
         assert_eq!(offset % 4, 0, "an aligned word");
-        let model = self.0.borrow();
+        let model = &mut *self.0.borrow_mut();
+        model.fence.read(offset, &mut model.violations);
         u32::from_le_bytes(
             model.memory[offset..offset + 4]
                 .try_into()
@@ -1679,13 +1687,19 @@ impl Dma for Memory {
     }
     fn write32(&mut self, offset: usize, value: u32) {
         assert_eq!(offset % 4, 0, "an aligned word");
-        self.0.borrow_mut().memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        let mut model = self.0.borrow_mut();
+        model.fence.write(offset);
+        model.memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
     fn read8(&self, offset: usize) -> u8 {
-        self.0.borrow().memory[offset]
+        let model = &mut *self.0.borrow_mut();
+        model.fence.read(offset, &mut model.violations);
+        model.memory[offset]
     }
     fn write8(&mut self, offset: usize, value: u8) {
-        self.0.borrow_mut().memory[offset] = value;
+        let mut model = self.0.borrow_mut();
+        model.fence.write(offset);
+        model.memory[offset] = value;
     }
     fn device_address(&self, offset: usize) -> Option<u32> {
         u32::try_from(self.wide_address(offset)?).ok()
@@ -1694,7 +1708,9 @@ impl Dma for Memory {
         let page = *self.0.borrow().pages.get(offset / 4096)?;
         Some(page + (offset % 4096) as u64)
     }
-    fn barrier(&self) {}
+    fn barrier(&self) {
+        self.0.borrow_mut().fence.barrier();
+    }
 }
 
 impl Clock for Time {

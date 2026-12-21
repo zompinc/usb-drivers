@@ -27,7 +27,7 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
-use super::{Device, Model};
+use super::{Device, Fence, Model};
 use crate::ohci::AREA_BYTES;
 use crate::usb::Speed;
 use crate::{Clock, Dma, MILLISECOND, Registers};
@@ -106,6 +106,8 @@ pub(in crate::tests) struct Ohci {
     done_head: u32,
     transfer: Option<Transfer>,
     pub(in crate::tests) violations: Vec<String>,
+    /// Whether the driver orders its reads after a completion.
+    fence: Fence,
     /// Firmware owns the controller until asked.
     pub(in crate::tests) firmware_owned: bool,
     /// Run no list: a controller that has stopped.
@@ -151,6 +153,7 @@ impl Ohci {
             done_head: 0,
             transfer: None,
             violations: Vec::new(),
+            fence: Fence::new(AREA_BYTES),
             firmware_owned: false,
             mute: false,
             iso: BTreeMap::new(),
@@ -461,6 +464,16 @@ impl Ohci {
         self.write32(ed + 8, next | (head & 2) | halted);
         self.write32(td + 8, self.done_head);
         self.done_head = td;
+        self.finish(&[td, ed + 8]);
+    }
+
+    /// Tell the fence the controller finished the words at `addresses`,
+    /// in the order it writes them: the ED's head, which says so, last.
+    fn finish(&mut self, addresses: &[u32]) {
+        for &address in addresses {
+            let at = self.offset(address);
+            self.fence.finish(at);
+        }
     }
 
     fn buffer_len(&self, td: u32) -> usize {
@@ -733,6 +746,7 @@ impl Ohci {
         self.write32(ed + 8, next | (head & 2));
         self.write32(itd + 8, self.done_head);
         self.done_head = itd;
+        self.finish(&[itd, itd + 16, ed + 8]);
     }
 
     // -----------------------------------------------------------------------
@@ -756,11 +770,13 @@ impl Ohci {
 
     fn write32(&mut self, address: u32, value: u32) {
         let at = self.offset(address);
+        self.fence.wrote(at);
         self.memory[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
 
     fn write16(&mut self, address: u32, value: u16) {
         let at = self.offset(address);
+        self.fence.wrote(at);
         self.memory[at..at + 2].copy_from_slice(&value.to_le_bytes());
     }
 
@@ -770,6 +786,7 @@ impl Ohci {
 
     fn write8(&mut self, address: u32, value: u8) {
         let at = self.offset(address);
+        self.fence.wrote(at);
         self.memory[at] = value;
     }
 }
@@ -803,7 +820,8 @@ impl Dma for Memory {
     }
     fn read32(&self, offset: usize) -> u32 {
         assert_eq!(offset % 4, 0, "an aligned word");
-        let model = self.0.borrow();
+        let model = &mut *self.0.borrow_mut();
+        model.fence.read(offset, &mut model.violations);
         u32::from_le_bytes(
             model.memory[offset..offset + 4]
                 .try_into()
@@ -812,20 +830,28 @@ impl Dma for Memory {
     }
     fn write32(&mut self, offset: usize, value: u32) {
         assert_eq!(offset % 4, 0, "an aligned word");
-        self.0.borrow_mut().memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        let mut model = self.0.borrow_mut();
+        model.fence.write(offset);
+        model.memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
     fn read8(&self, offset: usize) -> u8 {
-        self.0.borrow().memory[offset]
+        let model = &mut *self.0.borrow_mut();
+        model.fence.read(offset, &mut model.violations);
+        model.memory[offset]
     }
     fn write8(&mut self, offset: usize, value: u8) {
-        self.0.borrow_mut().memory[offset] = value;
+        let mut model = self.0.borrow_mut();
+        model.fence.write(offset);
+        model.memory[offset] = value;
     }
     fn device_address(&self, offset: usize) -> Option<u32> {
         let model = self.0.borrow();
         let page = model.pages.get(offset / 4096)?;
         Some(page + (offset % 4096) as u32)
     }
-    fn barrier(&self) {}
+    fn barrier(&self) {
+        self.0.borrow_mut().fence.barrier();
+    }
 }
 
 impl Clock for Time {

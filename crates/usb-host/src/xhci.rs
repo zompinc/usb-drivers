@@ -886,6 +886,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             if (control & TRB_CYCLE != 0) != self.event_cycle {
                 break;
             }
+            // The event, and what it says is done, are read after the
+            // cycle bit that says it is there.
+            self.memory.barrier();
             let parameter = self.read_memory64(at);
             let status = self.memory.read32(at + 8);
             self.take_event(parameter, status, control);

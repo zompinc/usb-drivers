@@ -269,6 +269,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             if self.address(at).ok() == Some(head) {
                 break;
             }
+            // The ITD and its buffer, after the head that moved past them.
+            self.memory.barrier();
             let control = self.memory.read32(at + ITD_CONTROL) >> CC_SHIFT;
             let status = self.memory.read32(at + ITD_STATUS) & 0xFFFF;
             let code = status >> 12;
