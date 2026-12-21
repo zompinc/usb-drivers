@@ -88,6 +88,8 @@ pub(super) struct Device {
     pub(super) setups: Vec<[u8; 8]>,
     /// A camera's stream, for one.
     pub(super) video: Option<Video>,
+    /// Requests it stalls: `bmRequestType` and `bRequest`.
+    pub(super) stall: Vec<(u8, u8)>,
 }
 
 /// A UVC camera's stream: frames of `frame_bytes`, each in packets with a
@@ -840,6 +842,9 @@ impl Model {
         let index = u16::from_le_bytes([setup[4], setup[5]]);
         let length = usize::from(u16::from_le_bytes([setup[6], setup[7]]));
         let dev = &mut self.devices[device];
+        if dev.stall.contains(&(request_type, request)) {
+            return Err(());
+        }
         let reply: Vec<u8> = match (request_type, request) {
             (0x80, 6) => {
                 let kind = (value >> 8) as u8;
@@ -1165,6 +1170,7 @@ fn device(
         outputs: Vec::new(),
         setups: Vec::new(),
         video: None,
+        stall: Vec::new(),
     }
 }
 

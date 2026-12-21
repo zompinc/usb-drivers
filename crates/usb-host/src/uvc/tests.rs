@@ -256,8 +256,12 @@ fn errors_lost_packets_and_bad_headers_mark_the_frame() {
         &[] as &[u8],
         "a header past the packet carries nothing"
     );
-    let p = frames.push(&[1]);
-    assert_eq!(p.data, &[] as &[u8]);
+    let p = frames.push(&[1, 0x80, 5]);
+    assert_eq!(
+        p.data,
+        &[] as &[u8],
+        "a header shorter than its own two bytes"
+    );
     assert_eq!(
         frames.push(&packet(EOF, &[])).ended,
         Some(Ended {
@@ -272,6 +276,97 @@ fn errors_lost_packets_and_bad_headers_mark_the_frame() {
             data: &[],
             ended: None
         }
+    );
+}
+
+#[test]
+fn a_packet_lost_between_frames_marks_the_next() {
+    let mut frames = Frames::new();
+    let _ = frames.push(&packet(EOF, &[1]));
+    frames.lost();
+    assert_eq!(
+        frames.push(&packet(FID | EOF, &[2])).ended,
+        Some(Ended {
+            bytes: 1,
+            error: true
+        }),
+        "its start may be missing"
+    );
+}
+
+/// The PC-W3's descriptor with `insert` put in at the first `before`.
+fn with_inserted(before: &[u8], insert: &[u8]) -> Vec<u8> {
+    let at = PC_W3
+        .windows(before.len())
+        .position(|w| w == before)
+        .expect("in the descriptor");
+    let mut bytes = PC_W3[..at].to_vec();
+    bytes.extend_from_slice(insert);
+    bytes.extend_from_slice(&PC_W3[at..]);
+    let total = bytes.len() as u16;
+    bytes[2..4].copy_from_slice(&total.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn a_streaming_interface_before_the_control_interface_is_not_ours() {
+    // Interface 5, video streaming, before the camera's IAD.
+    let stray = [
+        9, 4, 5, 0, 0, 0x0E, 2, 0, 0, //
+        14, 0x24, 1, 1, 14, 0, 0x85, 0, 3, 0, 0, 0, 1, 0, //
+        9, 4, 5, 1, 1, 0x0E, 2, 0, 0, //
+        7, 5, 0x85, 5, 64, 0, 1,
+    ];
+    let bytes = with_inserted(&[8, 0x0B], &stray);
+    let camera = Camera::parse(&bytes).expect("a camera");
+    assert_eq!((camera.streaming, camera.endpoint), (1, 0x82));
+    assert_eq!(camera.alternates().len(), 7);
+    assert!(camera.alternates().iter().all(|a| a.packet() != 64));
+}
+
+#[test]
+fn frames_after_a_format_not_read_belong_to_none() {
+    let mut bytes = PC_W3;
+    // The YUY2 format made a frame-based one, and its frames MJPEG ones.
+    let at = PC_W3
+        .windows(3)
+        .position(|w| w == [0x1b, 0x24, 0x04])
+        .expect("the YUY2 format");
+    bytes[at + 2] = 0x10;
+    for (i, window) in PC_W3.windows(3).enumerate() {
+        if window == [0x1e, 0x24, 0x05] {
+            bytes[i + 2] = 0x07;
+        }
+    }
+    let camera = Camera::parse(&bytes).expect("a camera");
+    assert_eq!(camera.frames().len(), 4, "only the MJPEG format's own");
+}
+
+#[test]
+fn an_endpoint_other_than_the_headers_is_no_alternate() {
+    let mut bytes = PC_W3;
+    let at = PC_W3
+        .windows(4)
+        .position(|w| w == [7, 5, 0x82, 5])
+        .expect("the first alternate's endpoint");
+    bytes[at + 2] = 0x84;
+    let camera = Camera::parse(&bytes).expect("a camera");
+    assert_eq!(camera.alternates().len(), 6);
+    assert!(camera.alternates().iter().all(|a| a.setting != 1));
+}
+
+#[test]
+fn an_alternate_of_no_bytes_is_never_taken() {
+    let mut bytes = PC_W3;
+    let at = PC_W3
+        .windows(6)
+        .position(|w| w == [7, 5, 0x82, 5, 0x80, 0])
+        .expect("the first alternate's endpoint");
+    bytes[at + 4] = 0;
+    let camera = Camera::parse(&bytes).expect("a camera");
+    assert_eq!(
+        camera.alternate_for(0, 1024).map(|(a, _)| a.setting),
+        Some(2)
     );
 }
 
