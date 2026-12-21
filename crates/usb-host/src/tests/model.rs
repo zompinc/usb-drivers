@@ -78,9 +78,11 @@ pub(super) struct Device {
     pub(super) report_descriptors: Vec<Vec<u8>>,
     /// Refuse `GET_DESCRIPTOR` of a report descriptor with a stall.
     pub(super) stall_report_descriptor: bool,
-    /// The interface a `SET_REPORT` just announced, until its data comes.
+    /// The interface a `SET_REPORT` just announced, or the entity an audio
+    /// `SET CUR` did, until its data comes.
     expect_output: Option<(u8, u16)>,
-    /// Every output report received: the interface, `wValue`, the bytes.
+    /// Every output report or audio control setting received: the
+    /// interface or entity, `wValue`, the bytes.
     pub(super) outputs: Vec<(u8, u16, Vec<u8>)>,
     /// Every SETUP it received, for the tests.
     pub(super) setups: Vec<[u8; 8]>,
@@ -840,6 +842,14 @@ impl Model {
                 dev.expect_output = Some((index as u8, value));
                 Vec::new()
             }
+            // An audio control's `SET CUR`, to the entity in `wIndex`'s high
+            // byte.
+            (0x21, 0x01) => {
+                dev.expect_output = Some(((index >> 8) as u8, value));
+                Vec::new()
+            }
+            // `SET_INTERFACE`, which `setups` keeps.
+            (0x01, 0x0B) => Vec::new(),
             (0x81, 6) if value == 0x2200 => {
                 if dev.stall_report_descriptor {
                     return Err(());

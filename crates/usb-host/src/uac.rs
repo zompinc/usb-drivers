@@ -12,7 +12,13 @@
 //!    starts moving samples: [`Stream::frames_per_interval`] each interval,
 //!    as the endpoint is synchronous to the host's frames.
 //!
+//! [`Earphones`] does all of this over any [`Host`], for a headset with
+//! both a microphone and an earpiece.
+//!
 //! From the USB Device Class Definition for Audio Devices, release 2.0.
+
+use crate::host::{self, Data, Endpoint, Host, Target};
+use crate::usb::{CONFIGURATION, Configuration, DEVICE, Setup, is_control_packet};
 
 /// A request to the device: `bmRequestType`, `bRequest`, `wValue`,
 /// `wIndex`; `wLength` is the data's.
@@ -26,6 +32,20 @@ pub struct Request {
     pub value: u16,
     /// `wIndex`.
     pub index: u16,
+}
+
+impl Request {
+    /// The request as a SETUP packet, with `length` bytes of data.
+    #[must_use]
+    pub const fn setup(self, length: u16) -> Setup {
+        Setup {
+            request_type: self.request_type,
+            request: self.request,
+            value: self.value,
+            index: self.index,
+            length,
+        }
+    }
 }
 
 /// Class, to an interface (or an entity in it), host to device.
@@ -105,6 +125,16 @@ impl Stream {
             u32::MAX
         } else {
             frames as u32
+        }
+    }
+
+    /// Its isochronous endpoint, as [`Host::open_iso`] takes it.
+    #[must_use]
+    pub const fn endpoint(&self) -> Endpoint {
+        Endpoint {
+            number: self.endpoint & 0x0F,
+            max_packet: self.max_packet,
+            interval: self.interval,
         }
     }
 
@@ -363,13 +393,216 @@ pub const fn set_interface(interface: u8, alternate: u8) -> Request {
     }
 }
 
+/// The most configuration descriptor [`Earphones::enumerate`] reads.
+const CONFIGURATION_BYTES: usize = 1024;
+
+/// Why [`Earphones`] could not go on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    /// A request or the controller failed.
+    Host(host::Error),
+    /// The device is not a headset with both a microphone and an earpiece.
+    NotEarphones,
+}
+
+impl From<host::Error> for Error {
+    fn from(error: host::Error) -> Self {
+        Self::Host(error)
+    }
+}
+
+/// A headset with a microphone and an earpiece, addressed and configured,
+/// and its isochronous endpoints while they stream. Finding the device,
+/// waiting for its port and replugging it are the board's.
+#[derive(Debug)]
+pub struct Earphones {
+    target: Target,
+    /// Its audio control interface.
+    pub control: u8,
+    /// The stream from it.
+    pub microphone: Stream,
+    /// The stream to it.
+    pub earpiece: Stream,
+    /// The microphone's and the earpiece's isochronous endpoints, while
+    /// open.
+    isos: Option<(usize, usize)>,
+}
+
+impl Earphones {
+    /// Give the device at `target`, which [`Host::open`] gave and nothing
+    /// has addressed, `address`, read its configuration and, if it is a
+    /// headset with both streams, configure it. On failure the target is
+    /// released.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotEarphones`] for any other device, [`Error::Host`] when a
+    /// request fails.
+    pub fn enumerate<H: Host>(hc: &mut H, mut target: Target, address: u8) -> Result<Self, Error> {
+        match configure(hc, &mut target, address) {
+            Ok(headset) => Ok(Self {
+                target,
+                control: headset.control,
+                microphone: headset.microphone,
+                earpiece: headset.earpiece,
+                isos: None,
+            }),
+            Err(error) => {
+                hc.release(&target);
+                Err(error)
+            }
+        }
+    }
+
+    /// The device, for requests of the caller's own.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// Set both streams' clocks to `rate` Hz, unmute both paths, open both
+    /// isochronous endpoints and select both streaming settings: the
+    /// microphone's endpoint and the earpiece's, for [`Host::iso_read`] and
+    /// [`Host::iso_write`]. If they are open already, they stay as they are.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Host`] when a request fails or the controller has no
+    /// isochronous endpoint to give; nothing is left open.
+    pub fn open<H: Host>(&mut self, hc: &mut H, rate: u32) -> Result<(usize, usize), Error> {
+        if let Some(isos) = self.isos {
+            return Ok(isos);
+        }
+        for stream in [self.microphone, self.earpiece] {
+            let _ = hc.control(
+                &self.target,
+                &set_sample_rate(self.control, stream.clock).setup(4),
+                Data::Out(&rate.to_le_bytes()),
+            )?;
+            if let Some(unit) = stream.feature_unit {
+                let _ = hc.control(
+                    &self.target,
+                    &set_mute(self.control, unit).setup(1),
+                    Data::Out(&[0]),
+                )?;
+            }
+        }
+        let microphone = hc.open_iso(&self.target, &self.microphone.endpoint(), true)?;
+        let earpiece = match hc.open_iso(&self.target, &self.earpiece.endpoint(), false) {
+            Ok(earpiece) => earpiece,
+            Err(error) => {
+                hc.close_iso(microphone);
+                return Err(error.into());
+            }
+        };
+        self.isos = Some((microphone, earpiece));
+        for stream in [self.microphone, self.earpiece] {
+            let selected = hc.control(
+                &self.target,
+                &set_interface(stream.interface, stream.alternate).setup(0),
+                Data::None,
+            );
+            if let Err(error) = selected {
+                self.stop(hc);
+                return Err(error.into());
+            }
+        }
+        Ok((microphone, earpiece))
+    }
+
+    /// The microphone's and the earpiece's isochronous endpoints, while
+    /// open.
+    #[must_use]
+    pub const fn isos(&self) -> Option<(usize, usize)> {
+        self.isos
+    }
+
+    /// Stop both streams, if open: select both interfaces' alternate
+    /// setting 0, as far as the device still answers, and close both
+    /// endpoints.
+    pub fn stop<H: Host>(&mut self, hc: &mut H) {
+        let Some((microphone, earpiece)) = self.isos.take() else {
+            return;
+        };
+        for stream in [self.microphone, self.earpiece] {
+            let _ = hc.control(
+                &self.target,
+                &set_interface(stream.interface, 0).setup(0),
+                Data::None,
+            );
+        }
+        hc.close_iso(microphone);
+        hc.close_iso(earpiece);
+    }
+
+    /// Stop both streams and release the device.
+    pub fn release<H: Host>(mut self, hc: &mut H) {
+        self.stop(hc);
+        hc.release(&self.target);
+    }
+}
+
+/// Both streams of a headset, and its control interface.
+struct Both {
+    control: u8,
+    microphone: Stream,
+    earpiece: Stream,
+}
+
+/// Address the device and read its configuration: both its streams, then
+/// configured.
+fn configure<H: Host>(hc: &mut H, target: &mut Target, address: u8) -> Result<Both, Error> {
+    let mut start = [0; 8];
+    let _ = hc.control(
+        target,
+        &Setup::get_descriptor(DEVICE, 0, 0, 8),
+        Data::In(&mut start),
+    )?;
+    let max_packet = if is_control_packet(start[7]) {
+        u16::from(start[7])
+    } else {
+        64
+    };
+    hc.assign(target, address, max_packet)?;
+    let mut config = [0; CONFIGURATION_BYTES];
+    let got = hc.control(
+        target,
+        &Setup::get_descriptor(CONFIGURATION, 0, 0, 9),
+        Data::In(&mut config[..9]),
+    )?;
+    let total = config
+        .get(..got)
+        .and_then(Configuration::total_length)
+        .map_or(9, usize::from)
+        .min(CONFIGURATION_BYTES);
+    let length = u16::try_from(total).unwrap_or(9);
+    let read = config.get_mut(..total).unwrap_or_default();
+    let got = hc.control(
+        target,
+        &Setup::get_descriptor(CONFIGURATION, 0, 0, length),
+        Data::In(read),
+    )?;
+    let bytes = config.get(..got).unwrap_or_default();
+    let headset = Headset::parse(bytes).ok_or(Error::NotEarphones)?;
+    let (Some(microphone), Some(earpiece)) = (headset.microphone, headset.earpiece) else {
+        return Err(Error::NotEarphones);
+    };
+    let value = Configuration::parse(bytes).map_or(1, |c| c.value);
+    let _ = hc.control(target, &Setup::set_configuration(value), Data::None)?;
+    Ok(Both {
+        control: headset.control,
+        microphone,
+        earpiece,
+    })
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The configuration descriptor of the LUDOS USB-C earphones
     /// (`3302:3b77`), read on the board's host port on 2026-12-14.
-    const LUDOS: [u8; 648] = [
+    pub(crate) const LUDOS: [u8; 648] = [
         0x09, 0x02, 0x88, 0x02, 0x04, 0x01, 0x00, 0x80, 0x32, 0x08, 0x0b, 0x00, 0x03, 0x01, 0x00,
         0x20, 0x00, 0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x20, 0x00, 0x09, 0x24, 0x01, 0x00,
         0x02, 0x04, 0x77, 0x00, 0x00, 0x08, 0x24, 0x0a, 0x01, 0x07, 0x07, 0x00, 0x00, 0x08, 0x24,

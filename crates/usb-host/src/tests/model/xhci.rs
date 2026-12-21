@@ -1672,25 +1672,15 @@ const fn is_isochronous(kind: u32) -> bool {
     kind == ISOCH_IN || kind == ISOCH_OUT
 }
 
-/// A high-speed USB audio headset, as the call recorder's earphones are:
-/// a control interface, a microphone on interface 1 (isochronous IN 0x83,
-/// 24 bytes a microframe) and an earpiece on interface 2 (isochronous OUT
-/// 0x03, 48 bytes), each stream at alternate setting 1.
+/// The call recorder's earphones, high-speed USB audio: a control
+/// interface, a microphone on interface 1 (isochronous IN 0x83, 24 bytes a
+/// microframe) and an earpiece on interface 2 (isochronous OUT 0x03, 48
+/// bytes), each stream at alternate setting 1.
 pub(in crate::tests) fn headset() -> Device {
-    let configuration = vec![
-        9, 2, 75, 0, 3, 1, 0, 0x80, 50, //
-        9, 4, 0, 0, 0, 1, 1, 0x20, 0, //
-        9, 4, 1, 0, 0, 1, 2, 0x20, 0, //
-        9, 4, 1, 1, 1, 1, 2, 0x20, 0, //
-        7, 5, 0x83, 0x0D, 24, 0, 1, //
-        9, 4, 2, 0, 0, 1, 2, 0x20, 0, //
-        9, 4, 2, 1, 1, 1, 2, 0x20, 0, //
-        7, 5, 0x03, 0x0D, 48, 0, 1,
-    ];
     super::device(
         Speed::High,
         super::device_descriptor(0, 64, 0x3302, 0x3b77, 0x0100),
-        configuration,
+        crate::uac::tests::LUDOS.to_vec(),
         &[(1, "Ferrix"), (2, "Model Headset")],
     )
 }

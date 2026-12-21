@@ -3,10 +3,12 @@
 //! recorder moves them. Every test runs on both.
 
 use std::string::String;
+use std::vec;
 use std::vec::Vec;
 
 use super::model::{self, IsoTraffic, xhci::headset};
 use crate::host::{Data, Endpoint, Error, Host, ISO_BYTES, Place, RootReset, Target};
+use crate::uac::{self, Earphones};
 use crate::usb::{DEVICE, Setup, Speed};
 use crate::{Clock, MILLISECOND, Parts};
 
@@ -33,6 +35,8 @@ trait Bench: Sized {
     fn traffic(&self, endpoint: u8) -> IsoTraffic;
     fn set_short(&self, bytes: usize);
     fn violations(&self) -> Vec<String>;
+    /// The headset's model.
+    fn headset(&self) -> model::Device;
 }
 
 struct Xhci(model::xhci::Shared);
@@ -70,6 +74,10 @@ impl Bench for Xhci {
 
     fn violations(&self) -> Vec<String> {
         self.0.borrow().violations.clone()
+    }
+
+    fn headset(&self) -> model::Device {
+        self.0.borrow().world.devices[0].clone()
     }
 }
 
@@ -110,6 +118,10 @@ impl Bench for Ehci {
 
     fn violations(&self) -> Vec<String> {
         self.0.borrow().violations.clone()
+    }
+
+    fn headset(&self) -> model::Device {
+        self.0.borrow().devices[0].clone()
     }
 }
 
@@ -440,10 +452,107 @@ fn packets_too_large_or_the_wrong_way_are_refused<B: Bench>() {
 }
 
 /// Every test above, as a test on one controller.
+/// The model with the headset on root port 0, and the controller with it
+/// opened there, not yet addressed.
+fn plugged<B: Bench>() -> (B, B::Hc, Target) {
+    let (bench, mut hc) = B::start();
+    assert_eq!(hc.reset_root_port(0), RootReset::Ready(Speed::High));
+    let place = Place {
+        root_port: 0,
+        route: 0,
+        speed: Speed::High,
+        translator: None,
+    };
+    let target = hc.open(&place).expect("a slot");
+    (bench, hc, target)
+}
+
+/// The requests after configuring: `bmRequestType`, `bRequest`, `wValue`,
+/// `wIndex`.
+fn requests_after_configuring(headset: &model::Device) -> Vec<(u8, u8, u16, u16)> {
+    let configured = headset
+        .setups
+        .iter()
+        .position(|setup| setup[..2] == [0, 9])
+        .expect("configured");
+    headset.setups[configured + 1..]
+        .iter()
+        .map(|setup| {
+            (
+                setup[0],
+                setup[1],
+                u16::from_le_bytes([setup[2], setup[3]]),
+                u16::from_le_bytes([setup[4], setup[5]]),
+            )
+        })
+        .collect()
+}
+
+fn the_earphones_open_stream_and_stop<B: Bench>() {
+    let (bench, mut hc, target) = plugged::<B>();
+    let mut earphones = Earphones::enumerate(&mut hc, target, 1).expect("earphones");
+    assert_eq!(bench.headset().configured, 1);
+    assert_eq!(earphones.microphone.endpoint(), MICROPHONE);
+    assert_eq!(earphones.earpiece.endpoint(), EARPIECE);
+
+    let (microphone, earpiece) = earphones.open(&mut hc, 48_000).expect("open");
+    assert_eq!(
+        earphones.open(&mut hc, 48_000),
+        Ok((microphone, earpiece)),
+        "once"
+    );
+    let headset = bench.headset();
+    assert_eq!(
+        requests_after_configuring(&headset),
+        [
+            (0x21, 1, 0x0100, 0x0100),
+            (0x21, 1, 0x0100, 0x0400),
+            (0x21, 1, 0x0100, 0x0200),
+            (0x21, 1, 0x0100, 0x0700),
+            (0x01, 11, 1, 1),
+            (0x01, 11, 1, 2),
+        ]
+    );
+    let rate = 48_000_u32.to_le_bytes().to_vec();
+    assert_eq!(
+        headset.outputs,
+        [
+            (1, 0x0100, rate.clone()),
+            (4, 0x0100, vec![0]),
+            (2, 0x0100, rate),
+            (7, 0x0100, vec![0]),
+        ],
+        "both clocks at 48 kHz, both units unmuted"
+    );
+
+    for n in 0..B::LEAD + 16 {
+        assert!(hc.iso_write(earpiece, &packet(n, 48)));
+    }
+    milliseconds(&bench, &mut hc, 4);
+    assert!(!received(&bench).is_empty(), "the earpiece plays");
+    assert!(
+        !read_all(&mut hc, microphone).is_empty(),
+        "the microphone hears"
+    );
+
+    earphones.release(&mut hc);
+    let after = requests_after_configuring(&bench.headset());
+    assert_eq!(
+        after[after.len() - 2..],
+        [(0x01, 11, 0, 1), (0x01, 11, 0, 2)]
+    );
+    no_violations(&bench);
+}
+
 macro_rules! on {
     ($controller:ident, $bench:ty) => {
         mod $controller {
             use super::*;
+
+            #[test]
+            fn the_earphones_open_stream_and_stop() {
+                super::the_earphones_open_stream_and_stop::<$bench>();
+            }
 
             #[test]
             fn both_streams_move_a_packet_each_microframe() {
@@ -536,4 +645,32 @@ fn ehci_counts_packets_the_controller_missed_and_never_moves_them_late() {
         "in order, none twice"
     );
     no_violations(&bench);
+}
+
+#[test]
+fn a_device_without_both_streams_is_not_earphones_and_is_released() {
+    let shared = model::xhci::Xhci::new();
+    let device = shared.borrow_mut().add(model::xhci::stick(Speed::High));
+    shared.borrow_mut().plug_root(0, device);
+    let mut hc = crate::xhci::Controller::start(Parts {
+        registers: model::xhci::Regs(shared.clone()),
+        memory: model::xhci::Memory(shared.clone()),
+        clock: model::xhci::Time(shared.clone()),
+    })
+    .map_err(|(error, _)| error)
+    .expect("the controller starts");
+    assert_eq!(hc.reset_root_port(0), RootReset::Ready(Speed::High));
+    let place = Place {
+        root_port: 0,
+        route: 0,
+        speed: Speed::High,
+        translator: None,
+    };
+    let target = hc.open(&place).expect("a slot");
+    assert_eq!(
+        Earphones::enumerate(&mut hc, target, 1).map(|_| ()),
+        Err(uac::Error::NotEarphones)
+    );
+    assert_eq!(shared.borrow().slots_used(), 0, "released");
+    assert_eq!(shared.borrow().world.devices[0].configured, 0);
 }

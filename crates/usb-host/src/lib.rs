@@ -27,7 +27,8 @@
 //!   slots, and control, interrupt, bulk and isochronous transfers;
 //! * `storage` (feature `storage`): a disk over the bulk-only transport;
 //! * [`uac`]: USB Audio Class 2.0 headsets -- their streams, read from
-//!   the configuration, and the requests that set them going;
+//!   the configuration, the requests that set them going, and
+//!   [`uac::Earphones`], which does it all over any [`Host`](host::Host);
 //! * [`usb`]: the standard requests and descriptors;
 //! * [`hub`]: the hub class's requests and port status;
 //! * `hid` (feature `hid`): the boot protocol's reports, and the events
