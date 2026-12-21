@@ -35,8 +35,8 @@ trait Bench: Sized {
     fn traffic(&self, endpoint: u8) -> IsoTraffic;
     fn set_short(&self, bytes: usize);
     fn violations(&self) -> Vec<String>;
-    /// The headset's model.
-    fn headset(&self) -> model::Device;
+    /// The model of the device on root port 0.
+    fn device(&self) -> model::Device;
 }
 
 struct Xhci(model::xhci::Shared);
@@ -82,7 +82,7 @@ impl Bench for Xhci {
         self.0.borrow().violations.clone()
     }
 
-    fn headset(&self) -> model::Device {
+    fn device(&self) -> model::Device {
         self.0.borrow().world.devices[0].clone()
     }
 }
@@ -126,7 +126,7 @@ impl Bench for Ehci {
         self.0.borrow().violations.clone()
     }
 
-    fn headset(&self) -> model::Device {
+    fn device(&self) -> model::Device {
         self.0.borrow().devices[0].clone()
     }
 }
@@ -494,7 +494,7 @@ fn requests_after_configuring(headset: &model::Device) -> Vec<(u8, u8, u16, u16)
 fn the_earphones_open_stream_and_stop<B: Bench>() {
     let (bench, mut hc, target) = plugged::<B>();
     let mut earphones = Earphones::enumerate(&mut hc, target, 1).expect("earphones");
-    assert_eq!(bench.headset().configured, 1);
+    assert_eq!(bench.device().configured, 1);
     assert_eq!(earphones.microphone.endpoint(), MICROPHONE);
     assert_eq!(earphones.earpiece.endpoint(), EARPIECE);
 
@@ -504,7 +504,7 @@ fn the_earphones_open_stream_and_stop<B: Bench>() {
         Ok((microphone, earpiece)),
         "once"
     );
-    let headset = bench.headset();
+    let headset = bench.device();
     assert_eq!(
         requests_after_configuring(&headset),
         [
@@ -539,7 +539,7 @@ fn the_earphones_open_stream_and_stop<B: Bench>() {
     );
 
     earphones.release(&mut hc);
-    let after = requests_after_configuring(&bench.headset());
+    let after = requests_after_configuring(&bench.device());
     assert_eq!(
         after[after.len() - 2..],
         [(0x01, 11, 0, 1), (0x01, 11, 0, 2)]
@@ -673,10 +673,13 @@ mod camera {
         interval: 1,
     };
 
-    /// The model with the camera on root port 0, and the controller with
-    /// it addressed.
+    /// The model with the camera on root port 0, sending the model's
+    /// numbered packets rather than video, and the controller with it
+    /// addressed.
     fn board() -> (Xhci, <Xhci as Bench>::Hc, Target) {
-        let (bench, mut hc) = Xhci::with(model::xhci::camera());
+        let mut camera = model::xhci::camera(0, 0);
+        camera.video = None;
+        let (bench, mut hc) = Xhci::with(camera);
         let mut target = opened(&mut hc);
         hc.assign(&mut target, 1, 64).expect("addressed");
         (bench, hc, target)
@@ -835,5 +838,106 @@ mod camera {
             ..VIDEO
         };
         assert_eq!(hc.open_iso(&target, &endpoint, true), Err(Error::TooLong));
+    }
+}
+
+/// A UVC camera through [`Webcam`], on xHCI: the PC-W3's descriptor, 1024
+/// bytes a microframe.
+mod webcam {
+    use super::*;
+    use crate::uvc::{self, Frames, Kind, Webcam};
+
+    /// The camera, enumerated, with frames of `frame_bytes` that it says
+    /// need `payload` bytes a microframe.
+    fn board(frame_bytes: usize, payload: u32) -> (Xhci, <Xhci as Bench>::Hc, Webcam) {
+        let (bench, mut hc) = Xhci::with(model::xhci::camera(frame_bytes, payload));
+        let target = opened(&mut hc);
+        let webcam = Webcam::enumerate(&mut hc, target, 1).expect("a camera");
+        (bench, hc, webcam)
+    }
+
+    #[test]
+    fn the_camera_agrees_on_640x480_streams_whole_frames_and_stops() {
+        let (bench, mut hc, mut webcam) = board(20_000, 0x400);
+        assert_eq!(bench.device().configured, 1);
+        let vga = webcam.camera.frame(Kind::Mjpeg, 640, 480).expect("640x480");
+        let streaming = webcam.start(&mut hc, &vga).expect("streaming");
+        assert_eq!(streaming.alternate.setting, 3, "1024 bytes");
+        assert!(streaming.enough);
+        assert_eq!(streaming.probe.max_payload, 0x400);
+        assert_eq!(webcam.start(&mut hc, &vga), Ok(streaming), "once");
+
+        let mut frames = Frames::new();
+        let mut ended = Vec::new();
+        let mut bytes = [0; ISO_BYTES];
+        for _ in 0..100 {
+            milliseconds(&bench, &mut hc, 1);
+            while let Some(length) = hc.iso_read(streaming.iso, &mut bytes) {
+                let payload = frames.push(&bytes[..length]);
+                ended.extend(payload.before);
+                ended.extend(payload.ended);
+            }
+        }
+        let sent = bench.device().video.expect("video").frames;
+        assert!(ended.len() >= 30, "{} frames", ended.len());
+        assert!(sent - ended.len() <= 1, "{} of {sent}", ended.len());
+        assert!(ended.iter().all(|e| *e
+            == uvc::Ended {
+                bytes: 20_000,
+                error: false
+            }));
+        assert_eq!(hc.iso_missed(streaming.iso), 0);
+
+        webcam.release(&mut hc);
+        let camera = bench.device();
+        let requests: Vec<(u8, u8, u16, u16, u16)> = camera
+            .setups
+            .iter()
+            .skip_while(|setup| setup[..2] != [0, 9])
+            .skip(1)
+            .map(|s| {
+                let word = |at: usize| u16::from_le_bytes([s[at], s[at + 1]]);
+                (s[0], s[1], word(2), word(4), word(6))
+            })
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                (0x21, 1, 0x0100, 1, 26),
+                (0xA1, 0x81, 0x0100, 1, 26),
+                (0x21, 1, 0x0200, 1, 26),
+                (0x01, 11, 3, 1, 0),
+                (0x01, 11, 0, 1, 0),
+            ]
+        );
+        let probe = &camera.outputs[0].2;
+        assert_eq!(
+            probe[..8],
+            [1, 0, 1, 3, 0x15, 0x16, 0x05, 0],
+            "MJPEG frame 3 at 30 fps"
+        );
+        let answer = &camera.video.as_ref().expect("video").probe;
+        assert_eq!(&camera.outputs[1].2, answer, "the answer committed");
+        no_violations(&bench);
+    }
+
+    #[test]
+    fn a_camera_asking_for_more_than_a_transaction_gets_the_largest() {
+        let (_bench, mut hc, mut webcam) = board(20_000, 3 * 1024);
+        let vga = webcam.camera.frame(Kind::Mjpeg, 640, 480).expect("640x480");
+        let streaming = webcam.start(&mut hc, &vga).expect("streaming");
+        assert_eq!(streaming.alternate.setting, 3);
+        assert!(!streaming.enough);
+    }
+
+    #[test]
+    fn a_device_without_video_is_no_camera_and_is_released() {
+        let (Xhci(shared), mut hc) = Xhci::with(headset());
+        let target = opened(&mut hc);
+        assert_eq!(
+            Webcam::enumerate(&mut hc, target, 1).map(|_| ()),
+            Err(uvc::Error::NotCamera)
+        );
+        assert_eq!(shared.borrow().slots_used(), 0, "released");
     }
 }

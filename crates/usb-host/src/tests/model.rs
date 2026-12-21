@@ -86,6 +86,40 @@ pub(super) struct Device {
     pub(super) outputs: Vec<(u8, u16, Vec<u8>)>,
     /// Every SETUP it received, for the tests.
     pub(super) setups: Vec<[u8; 8]>,
+    /// A camera's stream, for one.
+    pub(super) video: Option<Video>,
+}
+
+/// A UVC camera's stream: frames of `frame_bytes`, each in packets with a
+/// two-byte payload header, the frame ID turning each frame and the last
+/// packet's end-of-frame bit set.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Video {
+    /// The probe the camera answers `GET_CUR` with.
+    pub(super) probe: Vec<u8>,
+    pub(super) frame_bytes: usize,
+    /// Bytes of the frame being sent so far.
+    sent: usize,
+    fid: bool,
+    /// Frames sent whole.
+    pub(super) frames: usize,
+}
+
+impl Video {
+    /// The next packet, of at most `room` bytes.
+    pub(super) fn packet(&mut self, room: usize) -> Vec<u8> {
+        let data = (room - 2).min(self.frame_bytes - self.sent);
+        self.sent += data;
+        let last = self.sent == self.frame_bytes;
+        let mut packet = vec![2, 0x80 | u8::from(self.fid) | if last { 2 } else { 0 }];
+        packet.extend((0..data).map(|i| ((self.sent - data + i) % 251) as u8));
+        if last {
+            self.sent = 0;
+            self.fid = !self.fid;
+            self.frames += 1;
+        }
+        packet
+    }
 }
 
 /// A hub's port.
@@ -850,6 +884,8 @@ impl Model {
             }
             // `SET_INTERFACE`, which `setups` keeps.
             (0x01, 0x0B) => Vec::new(),
+            // A camera's `GET_CUR` of its probe.
+            (0xA1, 0x81) if value == 0x0100 => dev.video.as_ref().ok_or(())?.probe.clone(),
             (0x81, 6) if value == 0x2200 => {
                 if dev.stall_report_descriptor {
                     return Err(());
@@ -1128,6 +1164,7 @@ fn device(
         expect_output: None,
         outputs: Vec::new(),
         setups: Vec::new(),
+        video: None,
     }
 }
 

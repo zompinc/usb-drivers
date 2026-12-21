@@ -29,6 +29,9 @@
 //! * [`uac`]: USB Audio Class 2.0 headsets -- their streams, read from
 //!   the configuration, the requests that set them going, and
 //!   [`uac::Earphones`], which does it all over any [`Host`](host::Host);
+//! * [`uvc`]: USB Video Class cameras -- their formats and frame sizes,
+//!   the probe and commit that agree on one, the payload headers frames
+//!   come in, and [`uvc::Webcam`], which streams one over any host;
 //! * [`usb`]: the standard requests and descriptors;
 //! * [`hub`]: the hub class's requests and port status;
 //! * `hid` (feature `hid`): the boot protocol's reports, and the events
@@ -75,6 +78,7 @@ pub mod report;
 pub mod storage;
 pub mod uac;
 pub mod usb;
+pub mod uvc;
 #[cfg(feature = "hid")]
 pub mod watch;
 pub mod xhci;

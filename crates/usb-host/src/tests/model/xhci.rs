@@ -1375,9 +1375,14 @@ impl Xhci {
         let (code, left) = if ep.kind == ISOCH_IN {
             let n = traffic.sent;
             traffic.sent += 1;
-            let moved = asked.saturating_sub(self.iso_short);
-            for i in 0..moved {
-                self.write8(buffer + i as u64, ((n + i) % 251) as u8);
+            let video = self.world.devices[device].video.as_mut();
+            let bytes = match video {
+                Some(video) => video.packet(asked),
+                None => (0..asked).map(|i| ((n + i) % 251) as u8).collect(),
+            };
+            let moved = bytes.len().min(asked.saturating_sub(self.iso_short));
+            for (i, &byte) in bytes.iter().take(moved).enumerate() {
+                self.write8(buffer + i as u64, byte);
             }
             let code = if moved < asked { SHORT } else { SUCCESS };
             (code, (asked - moved) as u32)
@@ -1725,22 +1730,27 @@ pub(in crate::tests) fn headset() -> Device {
     )
 }
 
-/// A high-speed camera's video stream: isochronous IN 0x82 at interface 1,
-/// alternate setting 1, a packet of 1024 bytes each microframe.
-pub(in crate::tests) fn camera() -> Device {
-    let configuration = vec![
-        9, 2, 43, 0, 2, 1, 0, 0x80, 250, //
-        9, 4, 0, 0, 0, 0x0E, 1, 0, 0, //
-        9, 4, 1, 0, 0, 0x0E, 2, 0, 0, //
-        9, 4, 1, 1, 1, 0x0E, 2, 0, 0, //
-        7, 5, 0x82, 0x05, 0x00, 0x04, 1,
-    ];
-    super::device(
+/// The Genius PC-W3 webcam, high-speed UVC 1.0: its video stream on
+/// isochronous IN 0x82, interface 1, whose probe answers that frames of
+/// `frame_bytes` need `payload` bytes a microframe. Its frames are sent
+/// whole, `frame_bytes` each.
+pub(in crate::tests) fn camera(frame_bytes: usize, payload: u32) -> Device {
+    let mut camera = super::device(
         Speed::High,
         super::device_descriptor(0xEF, 64, 0x0458, 0x6006, 0x5002),
-        configuration,
+        crate::uvc::tests::PC_W3.to_vec(),
         &[(1, "Ferrix"), (2, "Model Camera")],
-    )
+    );
+    let mut probe = vec![0; 26];
+    probe[..8].copy_from_slice(&[1, 0, 1, 3, 0x15, 0x16, 0x05, 0]);
+    probe[18..22].copy_from_slice(&(frame_bytes as u32).to_le_bytes());
+    probe[22..26].copy_from_slice(&payload.to_le_bytes());
+    camera.video = Some(super::Video {
+        probe,
+        frame_bytes,
+        ..super::Video::default()
+    });
+    camera
 }
 
 fn pages_of(pages: &[u64]) -> std::collections::BTreeSet<u64> {
