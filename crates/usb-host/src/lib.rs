@@ -13,6 +13,8 @@
 //! and [`Clock`], and tested against a model of each controller and of the
 //! devices a DK board has on its bus:
 //!
+//! * [`aoa`]: Android Open Accessory, which asks an Android device to
+//!   become an accessory's peer;
 //! * [`host`]: what the bus asks of a controller, whichever it is;
 //! * `ehci` (feature `ehci`): that controller -- its reset, its two
 //!   schedules, control transfers, interrupt pipes polled every frame, and
@@ -55,6 +57,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod aoa;
 #[cfg(feature = "bus")]
 pub mod bus;
 #[cfg(feature = "ehci")]
