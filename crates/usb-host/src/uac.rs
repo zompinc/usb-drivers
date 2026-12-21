@@ -144,9 +144,15 @@ impl Headset {
         let mut at = 0;
         while let Some(&length) = bytes.get(at) {
             let length = usize::from(length);
-            let Some(d) = bytes.get(at..at + length).filter(|_| length >= 2) else {
+            let Some(descriptor) = bytes.get(at..at + length).filter(|_| length >= 2) else {
                 break;
             };
+            // Its first bytes, as far as any read here goes; the arms check
+            // `length` before reading past what came.
+            let mut d = [0; 16];
+            for (to, from) in d.iter_mut().zip(descriptor) {
+                *to = *from;
+            }
             match (d[1], interface.2) {
                 (INTERFACE, _) if length >= 9 => {
                     interface = (d[2], d[3], if d[5] == AUDIO { d[6] } else { 0 });
