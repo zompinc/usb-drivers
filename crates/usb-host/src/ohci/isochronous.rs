@@ -77,6 +77,10 @@ const PAGE_BITS: u32 = !0xFFF;
 
 const _: () = assert!(BUFFER_SLOTS <= 32, "a bit for each buffer");
 const _: () = assert!(
+    ISO_QUEUED * 1024 < 32_768,
+    "a full queue spans under half the counter"
+);
+const _: () = assert!(
     super::PAGE.is_multiple_of(ISO_BYTES),
     "no buffer crosses a page"
 );
@@ -156,12 +160,16 @@ impl Iso {
     }
 
     /// The frame the next packet goes in, and the one after it due next.
-    /// A queue that ran dry or fell behind starts again [`LEAD`] frames
-    /// ahead of `now`, and counts one interval missed.
+    /// The frame due is kept only while it is no further ahead of `now`
+    /// than the packets queued before it reach: otherwise the queue ran
+    /// dry, fell behind or sat idle (perhaps for long enough that the 16-bit
+    /// frame counter came round), and starts again [`LEAD`] frames ahead,
+    /// counting one interval missed.
     fn schedule(&mut self, now: u16) -> u16 {
         let soonest = now.wrapping_add(LEAD);
+        let reach = i32::from(self.step) * (self.queued.max(1) as i32);
         let frame = match self.next_frame {
-            Some(due) if (due.wrapping_sub(soonest) as i16) >= 0 => due,
+            Some(due) if (0..=reach).contains(&i32::from(due.wrapping_sub(soonest) as i16)) => due,
             Some(_) => {
                 self.missed = self.missed.saturating_add(1);
                 soonest
@@ -214,12 +222,13 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         );
         self.memory.write32(ed + ED_TAIL, first);
         self.memory.write32(ed + ED_HEAD, first);
-        // bInterval n: a packet every 2^(n-1) frames.
-        let exponent = u32::from(endpoint.interval.clamp(1, 16)) - 1;
+        // bInterval n: a packet every 2^(n-1) frames, at most 1024, so a
+        // full queue spans less than half the 16-bit frame counter.
+        let exponent = u32::from(endpoint.interval.clamp(1, 11)) - 1;
         let mut state = Iso {
             inward,
             max_packet,
-            step: 1 << exponent.min(15),
+            step: 1 << exponent,
             oldest: 0,
             queued: 0,
             next_frame: None,
