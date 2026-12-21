@@ -1,5 +1,5 @@
 [package]
-name = "xhci-host"
+name = "usb-host"
 description = "A USB host as logic over registers and DMA memory: xHCI, hubs, and control, interrupt, bulk and isochronous transfers; EHCI, HID keyboards and mice and bulk-only disks as features"
 version = "0.1.0"
 edition = "2024"
@@ -27,7 +27,7 @@ storage = []
 [dev-dependencies]
 # The tests drive the whole crate, so they turn every feature on: a crate's
 # dev-dependency on itself adds features to its test build only.
-xhci-host = { path = ".", features = ["bus"] }
+usb-host = { path = ".", features = ["bus"] }
 ferrix-native-abi = { workspace = true }
 ferrix-usb-serial = { workspace = true }
 

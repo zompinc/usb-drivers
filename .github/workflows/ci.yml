@@ -42,13 +42,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # xhci-host's tests turn every feature on, so the steps above never
+      # usb-host's tests turn every feature on, so the steps above never
       # see it with fewer; check each feature on its own, and none.
-      - name: Clippy, xhci-host per feature
+      - name: Clippy, usb-host per feature
         run: |
           for features in "" ehci storage hid bus; do
             echo "::group::features: '$features'"
-            cargo clippy -p xhci-host --no-default-features --features "$features" --locked -- -D warnings
+            cargo clippy -p usb-host --no-default-features --features "$features" --locked -- -D warnings
             echo "::endgroup::"
           done
 
@@ -57,9 +57,9 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: |
           cargo doc --workspace --no-deps --locked
-          cargo doc -p xhci-host --no-deps --no-default-features --locked
+          cargo doc -p usb-host --no-deps --no-default-features --locked
 
       - name: Build for bare-metal AArch64
         run: |
           cargo build --workspace --locked --target aarch64-unknown-none-softfloat
-          cargo build -p xhci-host --no-default-features --locked --target aarch64-unknown-none-softfloat
+          cargo build -p usb-host --no-default-features --locked --target aarch64-unknown-none-softfloat

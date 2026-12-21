@@ -6,7 +6,7 @@ Bare-metal USB controller drivers in Rust, `no_std`, written as logic over regis
 - `usb-function` (`crates/usb-function`): the device side of USB (chapter 9's standard requests, a CDC-ACM serial port, and `Endpoints`, the data side classes use), for any controller.
 - `usb-mtp` (`crates/usb-mtp`): the responder side of MTP, so a PC or phone browses, reads, deletes and copies in a device's files, through a `Store` trait and over any controller's `Endpoints`.
 - `usb-audio` (`crates/usb-audio`): a USB Audio Class 2.0 headset function, 48 kHz mono both ways with a feedback endpoint, as a part of a device's configuration, for any controller.
-- `xhci-host` (`crates/xhci-host`): a USB host: xHCI, hubs, and control, interrupt, bulk and isochronous transfers. Optional features add EHCI (`ehci`), bulk-only disks (`storage`), boot-protocol keyboards and mice as ferrix input events (`hid`), and ferrix's enumeration layer (`bus`).
+- `usb-host` (`crates/usb-host`): a USB host: xHCI, hubs, and control, interrupt, bulk and isochronous transfers. Optional features add EHCI (`ehci`), bulk-only disks (`storage`), boot-protocol keyboards and mice as ferrix input events (`hid`), and ferrix's enumeration layer (`bus`).
 
 The other crates came along because the optional features or the tests use them: ferrix's input, interface-export and system-call protocols, and its USB serial class drivers. The tests turn every feature on. Each driver is tested on the host against a model of its controller, so `cargo test` needs no hardware.
 

@@ -3,7 +3,7 @@
 //! memory.
 //!
 //! In ferrix, where this crate came from, `usbdev` is to run it in a
-//! ring-3 process under devmgr, as `usbhid` runs `xhci-host` for the DK boards
+//! ring-3 process under devmgr, as `usbhid` runs `usb-host` for the DK boards
 //! (`docs/vendor/google/pixel7/USB-HANDOVER.md`, phase 3). The process holds an
 //! `IoMapping` of the controller's 64 KiB window at `0x1121_0000`, its
 //! interrupt (SPI 379), and pinned memory for what the controller reads
