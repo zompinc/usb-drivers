@@ -453,6 +453,24 @@ fn a_processor_away_too_long_finds_late_packets_counted_missed() {
 }
 
 #[test]
+fn an_earpiece_idle_for_40_seconds_plays_again_at_once() {
+    let (model, mut hc, target, device) = board();
+    let ear = hc
+        .open_iso(&target, &EARPIECE, false)
+        .expect("the earpiece");
+    for n in 0..4 {
+        assert!(hc.iso_write(ear, &packet(n, 192)));
+    }
+    // 40 s: past half the 16-bit frame counter's 65.5 s.
+    hc.clock().sleep_nanos(40_000 * MILLISECOND);
+    hc.service(|_| {}).expect("served");
+    assert!(hc.iso_write(ear, &packet(4, 192)));
+    run(&mut hc, 5);
+    assert_eq!(model.borrow().iso[&(device, 0x03)].received.len(), 5);
+    assert_eq!(hc.iso_missed(ear), 1);
+}
+
+#[test]
 fn both_streams_run_together_and_close() {
     let (model, mut hc, target, device) = board();
     let mic = hc
