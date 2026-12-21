@@ -41,13 +41,11 @@ trait Bench: Sized {
 
 struct Xhci(model::xhci::Shared);
 
-impl Bench for Xhci {
-    type Hc = crate::xhci::Controller<model::xhci::Regs, model::xhci::Memory, model::xhci::Time>;
-    const LEAD: usize = 1;
-
-    fn start() -> (Self, Self::Hc) {
+impl Xhci {
+    /// The model with `device` on root port 0, and the controller started.
+    fn with(device: model::Device) -> (Self, <Self as Bench>::Hc) {
         let shared = model::xhci::Xhci::new();
-        let device = shared.borrow_mut().add(headset());
+        let device = shared.borrow_mut().add(device);
         shared.borrow_mut().plug_root(0, device);
         let hc = crate::xhci::Controller::start(Parts {
             registers: model::xhci::Regs(shared.clone()),
@@ -58,7 +56,15 @@ impl Bench for Xhci {
         .expect("the controller starts");
         (Self(shared), hc)
     }
+}
 
+impl Bench for Xhci {
+    type Hc = crate::xhci::Controller<model::xhci::Regs, model::xhci::Memory, model::xhci::Time>;
+    const LEAD: usize = 1;
+
+    fn start() -> (Self, Self::Hc) {
+        Self::with(headset())
+    }
     fn sleep(&self, nanos: u64) {
         model::xhci::Time(self.0.clone()).sleep_nanos(nanos);
     }
@@ -128,15 +134,7 @@ impl Bench for Ehci {
 /// The model with the headset on root port 0, and the controller with the
 /// headset addressed and configured.
 fn board<B: Bench>() -> (B, B::Hc, Target) {
-    let (bench, mut hc) = B::start();
-    assert_eq!(hc.reset_root_port(0), RootReset::Ready(Speed::High));
-    let place = Place {
-        root_port: 0,
-        route: 0,
-        speed: Speed::High,
-        translator: None,
-    };
-    let mut target = hc.open(&place).expect("a slot");
+    let (bench, mut hc, mut target) = plugged::<B>();
     let mut bytes = [0; 8];
     let _ = hc
         .control(
@@ -456,6 +454,12 @@ fn packets_too_large_or_the_wrong_way_are_refused<B: Bench>() {
 /// opened there, not yet addressed.
 fn plugged<B: Bench>() -> (B, B::Hc, Target) {
     let (bench, mut hc) = B::start();
+    let target = opened(&mut hc);
+    (bench, hc, target)
+}
+
+/// The high-speed device on root port 0, reset and opened.
+fn opened(hc: &mut impl Host) -> Target {
     assert_eq!(hc.reset_root_port(0), RootReset::Ready(Speed::High));
     let place = Place {
         root_port: 0,
@@ -463,8 +467,7 @@ fn plugged<B: Bench>() -> (B, B::Hc, Target) {
         speed: Speed::High,
         translator: None,
     };
-    let target = hc.open(&place).expect("a slot");
-    (bench, hc, target)
+    hc.open(&place).expect("a slot")
 }
 
 /// The requests after configuring: `bmRequestType`, `bRequest`, `wValue`,
@@ -649,28 +652,128 @@ fn ehci_counts_packets_the_controller_missed_and_never_moves_them_late() {
 
 #[test]
 fn a_device_without_both_streams_is_not_earphones_and_is_released() {
-    let shared = model::xhci::Xhci::new();
-    let device = shared.borrow_mut().add(model::xhci::stick(Speed::High));
-    shared.borrow_mut().plug_root(0, device);
-    let mut hc = crate::xhci::Controller::start(Parts {
-        registers: model::xhci::Regs(shared.clone()),
-        memory: model::xhci::Memory(shared.clone()),
-        clock: model::xhci::Time(shared.clone()),
-    })
-    .map_err(|(error, _)| error)
-    .expect("the controller starts");
-    assert_eq!(hc.reset_root_port(0), RootReset::Ready(Speed::High));
-    let place = Place {
-        root_port: 0,
-        route: 0,
-        speed: Speed::High,
-        translator: None,
-    };
-    let target = hc.open(&place).expect("a slot");
+    let (Xhci(shared), mut hc) = Xhci::with(model::xhci::stick(Speed::High));
+    let target = opened(&mut hc);
     assert_eq!(
         Earphones::enumerate(&mut hc, target, 1).map(|_| ()),
         Err(uac::Error::NotEarphones)
     );
     assert_eq!(shared.borrow().slots_used(), 0, "released");
     assert_eq!(shared.borrow().world.devices[0].configured, 0);
+}
+
+/// Large packets, on xHCI only: a camera's video stream, 1024 bytes each
+/// microframe.
+mod camera {
+    use super::*;
+
+    const VIDEO: Endpoint = Endpoint {
+        number: 2,
+        max_packet: 1024,
+        interval: 1,
+    };
+
+    /// The model with the camera on root port 0, and the controller with
+    /// it addressed.
+    fn board() -> (Xhci, <Xhci as Bench>::Hc, Target) {
+        let (bench, mut hc) = Xhci::with(model::xhci::camera());
+        let mut target = opened(&mut hc);
+        hc.assign(&mut target, 1, 64).expect("addressed");
+        (bench, hc, target)
+    }
+
+    /// Let `n` milliseconds pass, reading `iso` after each.
+    fn reading(bench: &Xhci, hc: &mut <Xhci as Bench>::Hc, n: usize, iso: usize) -> Vec<Vec<u8>> {
+        let mut packets = Vec::new();
+        for _ in 0..n {
+            milliseconds(bench, hc, 1);
+            packets.extend(read_all(hc, iso));
+        }
+        packets
+    }
+
+    /// Whether `packets` are the model's, one after another, from `first`.
+    fn in_order(packets: &[Vec<u8>], first: usize) -> bool {
+        packets
+            .iter()
+            .enumerate()
+            .all(|(n, bytes)| *bytes == packet(first + n, 1024))
+    }
+
+    #[test]
+    fn a_1024_byte_endpoint_moves_a_whole_packet_each_microframe() {
+        let (bench, mut hc, target) = board();
+        let iso = hc.open_iso(&target, &VIDEO, true).expect("open");
+        let packets = reading(&bench, &mut hc, 40, iso);
+        assert!(packets.len() >= 39 * 8, "{} packets", packets.len());
+        assert!(in_order(&packets, 0), "every byte of every packet");
+        assert_eq!(hc.iso_missed(iso), 0);
+        assert_eq!(dry(&bench, 0x82), 0, "never ran dry");
+        no_violations(&bench);
+    }
+
+    #[test]
+    fn a_1024_byte_endpoint_rides_out_5_ms_away() {
+        let (bench, mut hc, target) = board();
+        let iso = hc.open_iso(&target, &VIDEO, true).expect("open");
+        let mut packets = reading(&bench, &mut hc, 2, iso);
+        bench.sleep(5 * MILLISECOND);
+        packets.extend(reading(&bench, &mut hc, 3, iso));
+        assert!(in_order(&packets, 0), "none lost");
+        assert_eq!(
+            packets.len(),
+            bench.traffic(0x82).sent,
+            "every packet sent was read"
+        );
+        assert_eq!(hc.iso_missed(iso), 0);
+        no_violations(&bench);
+    }
+
+    #[test]
+    fn a_reader_that_falls_behind_keeps_the_newest_64_packets() {
+        let (bench, mut hc, target) = board();
+        let iso = hc.open_iso(&target, &VIDEO, true).expect("open");
+        milliseconds(&bench, &mut hc, 20);
+        let packets = read_all(&mut hc, iso);
+        assert_eq!(packets.len(), 64, "half its 128 slots");
+        // The newest 64 taken off the controller: some it finished after
+        // the last service may not be among them.
+        let sent = bench.traffic(0x82).sent;
+        let first = (sent - 64 - 8..=sent - 64)
+            .find(|&first| in_order(&packets, first))
+            .expect("64 packets in a row, among the newest");
+        assert_eq!(
+            hc.iso_missed(iso) as usize,
+            first,
+            "each one dropped counted"
+        );
+        no_violations(&bench);
+    }
+
+    #[test]
+    fn endpoints_past_the_pool_are_refused_and_give_their_pages_back() {
+        let (_bench, mut hc, target) = board();
+        let first = hc
+            .open_iso(&target, &VIDEO, true)
+            .expect("a third of the pool");
+        let other = |number| Endpoint { number, ..VIDEO };
+        let second = hc
+            .open_iso(&target, &other(3), true)
+            .expect("another third");
+        assert_eq!(hc.open_iso(&target, &other(4), true), Err(Error::Memory));
+        hc.close_iso(second);
+        let again = hc.open_iso(&target, &other(3), true);
+        assert!(again.is_ok(), "the pages came back: {again:?}");
+        hc.close_iso(first);
+    }
+
+    #[test]
+    fn packets_past_1024_bytes_are_refused() {
+        let (_bench, mut hc, target) = board();
+        let endpoint = Endpoint {
+            max_packet: 1025,
+            ..VIDEO
+        };
+        assert_eq!(hc.open_iso(&target, &endpoint, true), Err(Error::TooLong));
+    }
 }

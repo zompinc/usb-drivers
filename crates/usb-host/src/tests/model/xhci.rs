@@ -1685,6 +1685,24 @@ pub(in crate::tests) fn headset() -> Device {
     )
 }
 
+/// A high-speed camera's video stream: isochronous IN 0x82 at interface 1,
+/// alternate setting 1, a packet of 1024 bytes each microframe.
+pub(in crate::tests) fn camera() -> Device {
+    let configuration = vec![
+        9, 2, 43, 0, 2, 1, 0, 0x80, 250, //
+        9, 4, 0, 0, 0, 0x0E, 1, 0, 0, //
+        9, 4, 1, 0, 0, 0x0E, 2, 0, 0, //
+        9, 4, 1, 1, 1, 0x0E, 2, 0, 0, //
+        7, 5, 0x82, 0x05, 0x00, 0x04, 1,
+    ];
+    super::device(
+        Speed::High,
+        super::device_descriptor(0xEF, 64, 0x0458, 0x6006, 0x5002),
+        configuration,
+        &[(1, "Ferrix"), (2, "Model Camera")],
+    )
+}
+
 fn pages_of(pages: &[u64]) -> std::collections::BTreeSet<u64> {
     pages.iter().copied().collect()
 }

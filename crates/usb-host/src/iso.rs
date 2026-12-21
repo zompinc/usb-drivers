@@ -10,6 +10,8 @@ pub(crate) struct Held<const N: usize> {
     entries: [(u16, u16); N],
     head: usize,
     len: usize,
+    /// The most kept, at most `N`.
+    limit: usize,
 }
 
 impl<const N: usize> Held<N> {
@@ -19,7 +21,15 @@ impl<const N: usize> Held<N> {
             entries: [(0, 0); N],
             head: 0,
             len: 0,
+            limit: N,
         }
+    }
+
+    /// Keeping at most `limit` packets, and never more than `N`.
+    pub(crate) const fn with_limit(limit: usize) -> Self {
+        let mut held = Self::new();
+        held.limit = if limit < N { limit } else { N };
+        held
     }
 
     /// Keep the packet at `at`, of `len` bytes: where the oldest was, if it
@@ -29,7 +39,7 @@ impl<const N: usize> Held<N> {
         reason = "places and packets are counted in 16 bits"
     )]
     pub(crate) fn push(&mut self, at: usize, len: usize) -> Option<usize> {
-        let dropped = if self.len == N {
+        let dropped = if self.len >= self.limit {
             self.pop().map(|(at, _)| at)
         } else {
             None
@@ -53,7 +63,6 @@ impl<const N: usize> Held<N> {
     }
 }
 
-#[cfg(any(feature = "ohci", feature = "ehci"))]
 /// Which of `32 * WORDS` buffers are in use, a bit each, so a buffer is
 /// never in two places.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,10 +70,21 @@ pub(crate) struct Buffers<const WORDS: usize> {
     used: [u32; WORDS],
 }
 
-#[cfg(any(feature = "ohci", feature = "ehci"))]
 impl<const WORDS: usize> Buffers<WORDS> {
+    #[cfg(any(feature = "ohci", feature = "ehci"))]
     pub(crate) const fn new() -> Self {
         Self { used: [0; WORDS] }
+    }
+
+    /// Only the first `count` buffers, all free; the rest are never
+    /// handed out.
+    pub(crate) fn first(count: usize) -> Self {
+        let mut used = [u32::MAX; WORDS];
+        for (word, bits) in used.iter_mut().enumerate() {
+            let free = count.saturating_sub(word * 32).min(32);
+            *bits = u32::MAX.checked_shl(free as u32).unwrap_or(0);
+        }
+        Self { used }
     }
 
     /// A free buffer, taken.
@@ -152,12 +172,11 @@ impl Schedule {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(feature = "ohci", feature = "ehci"))]
     use std::vec::Vec;
 
-    use super::Held;
     #[cfg(any(feature = "ohci", feature = "ehci"))]
-    use super::{Buffers, Schedule};
+    use super::Schedule;
+    use super::{Buffers, Held};
 
     #[test]
     fn the_oldest_held_packet_makes_room() {
@@ -168,6 +187,27 @@ mod tests {
         assert_eq!(held.pop(), Some((6, 11)));
         assert_eq!(held.pop(), Some((7, 12)));
         assert_eq!(held.pop(), None);
+    }
+
+    #[test]
+    fn held_packets_past_the_limit_drop_the_oldest() {
+        let mut held = Held::<4>::with_limit(2);
+        assert_eq!(held.push(1, 10), None);
+        assert_eq!(held.push(2, 10), None);
+        assert_eq!(held.push(3, 10), Some(1));
+        assert_eq!(Held::<2>::with_limit(9).push(1, 1), None, "at most N");
+    }
+
+    #[test]
+    fn only_the_first_buffers_are_handed_out() {
+        let mut buffers = Buffers::<2>::first(33);
+        let taken: Vec<usize> = (0..64).filter_map(|_| buffers.take()).collect();
+        assert_eq!(taken, (0..33).collect::<Vec<_>>());
+        assert_eq!(
+            Buffers::<1>::first(64).take(),
+            Some(0),
+            "past the end is all"
+        );
     }
 
     #[cfg(any(feature = "ohci", feature = "ehci"))]
