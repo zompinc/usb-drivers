@@ -30,8 +30,8 @@ pub const PIPE_BYTES: usize = 64;
 /// The most one request of a bulk IN stream reads: a high-speed bulk
 /// endpoint's packet, or several full-speed ones.
 pub const STREAM_BYTES: usize = 512;
-/// The largest packet an isochronous endpoint moves on xHCI: a high-speed
-/// USB audio device's, a microframe's worth. OHCI's limit is its own
+/// The largest packet an isochronous endpoint moves on xHCI and EHCI: a
+/// high-speed USB audio device's, a microframe's worth. OHCI's limit is its own
 /// (`ohci::ISO_BYTES`), for full-speed packets of a frame.
 pub const ISO_BYTES: usize = 64;
 
@@ -492,7 +492,7 @@ pub trait Host {
     /// [`Error::Unsupported`] from a controller without isochronous
     /// transfers, [`Error::NoPipe`] when every isochronous endpoint is open,
     /// [`Error::TooLong`] for a packet past the controller's limit
-    /// ([`ISO_BYTES`] on xHCI).
+    /// ([`ISO_BYTES`] on xHCI and EHCI).
     fn open_iso(
         &mut self,
         target: &Target,
