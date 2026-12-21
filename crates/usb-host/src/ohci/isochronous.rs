@@ -77,7 +77,7 @@ const PAGE_BITS: u32 = !0xFFF;
 
 const _: () = assert!(BUFFER_SLOTS <= 32, "a bit for each buffer");
 const _: () = assert!(
-    ISO_QUEUED * 1024 < 32_768,
+    (ISO_QUEUED + 1) * 1024 < 32_768,
     "a full queue spans under half the counter"
 );
 const _: () = assert!(
@@ -167,7 +167,9 @@ impl Iso {
     /// counting one interval missed.
     fn schedule(&mut self, now: u16) -> u16 {
         let soonest = now.wrapping_add(LEAD);
-        let reach = i32::from(self.step) * (self.queued.max(1) as i32);
+        // The next one due is an interval past the newest queued, so as
+        // much as `queued + 1` intervals past the oldest.
+        let reach = i32::from(self.step) * (self.queued as i32 + 1);
         let frame = match self.next_frame {
             Some(due) if (0..=reach).contains(&i32::from(due.wrapping_sub(soonest) as i16)) => due,
             Some(_) => {
