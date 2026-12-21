@@ -453,6 +453,36 @@ fn a_processor_away_too_long_finds_late_packets_counted_missed() {
 }
 
 #[test]
+fn an_earpiece_every_8_frames_gets_one_packet_each_8_frames_in_order() {
+    let (model, mut hc, target, device) = board();
+    let slow = Endpoint {
+        interval: 4,
+        ..EARPIECE
+    };
+    let ear = hc.open_iso(&target, &slow, false).expect("the earpiece");
+    let mut sent = 0;
+    for _ in 0..400 {
+        while hc.iso_room(ear) > 0 {
+            assert!(hc.iso_write(ear, &packet(sent, 192)));
+            sent += 1;
+        }
+        run(&mut hc, 1);
+    }
+    let got = model.borrow().iso[&(device, 0x03)].received.clone();
+    assert!(
+        (49..=51).contains(&got.len()),
+        "one each 8 ms: {}",
+        got.len()
+    );
+    assert!(
+        got.iter().enumerate().all(|(n, p)| *p == packet(n, 192)),
+        "in order"
+    );
+    assert_eq!(hc.iso_missed(ear), 0);
+    assert!(violations(&model).is_empty(), "{:?}", violations(&model));
+}
+
+#[test]
 fn an_earpiece_idle_for_40_seconds_plays_again_at_once() {
     let (model, mut hc, target, device) = board();
     let ear = hc
