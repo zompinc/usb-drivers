@@ -178,6 +178,8 @@ pub(super) struct Model {
     /// The microframe each word last written with bit 31 set (an iTD
     /// transaction's Active) was written in, by offset.
     activated: BTreeMap<usize, u64>,
+    /// Whether the driver orders its reads after a completion.
+    fence: Fence,
 }
 
 pub(super) type Shared = Rc<RefCell<Model>>;
@@ -198,6 +200,7 @@ impl Model {
             frame: 0,
             violations: Vec::new(),
             async_runs: 0,
+            fence: Fence::new(AREA_BYTES),
             wedged: false,
             split_starts: Vec::new(),
             iso: BTreeMap::new(),
@@ -468,6 +471,7 @@ impl Model {
             let Some(device) = self.find(address) else {
                 // Nobody answers.
                 self.write32(word, (transaction & !(1 << 31)) | (1 << 28));
+                self.fence.finish(Self::offset(word));
                 continue;
             };
             let declared = self.iso_endpoint(device, endpoint);
@@ -518,6 +522,7 @@ impl Model {
                 word,
                 (transaction & !(1 << 31) & !(0xFFF << 16)) | ((moved as u32) << 16),
             );
+            self.fence.finish(Self::offset(word));
         }
     }
 
@@ -688,6 +693,8 @@ impl Model {
         self.write32(qtd + 8, done);
         self.write32(qh + 12, qtd);
         self.write32(qh + 24, done);
+        self.fence.finish(Self::offset(qtd + 8));
+        self.fence.finish(Self::offset(qh + 24));
         if error.is_none() {
             let next = self.read32(qtd);
             self.write32(qh + 16, next);
@@ -1016,6 +1023,7 @@ impl Model {
 
     fn write32(&mut self, address: u32, value: u32) {
         let at = Self::offset(address);
+        self.fence.wrote(at);
         self.memory[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
 
@@ -1025,7 +1033,92 @@ impl Model {
 
     fn write8(&mut self, address: u32, value: u8) {
         let at = Self::offset(address);
+        self.fence.wrote(at);
         self.memory[at] = value;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Read ordering
+// ---------------------------------------------------------------------------
+
+/// Whether the driver orders its reads after a completion. Loads from
+/// non-cacheable memory can pass each other, so once the driver has read a
+/// word the controller finished, it must call [`Dma::barrier`] before
+/// reading anything else the controller wrote but status words, or it may
+/// see what was there before.
+#[derive(Debug)]
+pub(super) struct Fence {
+    /// The words the controller finished and the driver has not read, by
+    /// offset: when each was finished, counted.
+    finished: BTreeMap<usize, u64>,
+    /// How many words the controller has finished.
+    count: u64,
+    /// Every word the controller ever finished: status words, each written
+    /// whole, which a poll may read in any order.
+    statuses: BTreeSet<usize>,
+    /// The latest finished word the driver read since its last barrier,
+    /// and when it was finished.
+    read: Option<(usize, u64)>,
+    /// Whether the controller wrote each word last, rather than the
+    /// driver: only those can be stale.
+    wrote: Vec<bool>,
+}
+
+impl Fence {
+    /// A fence over `bytes` bytes of memory.
+    pub(super) fn new(bytes: usize) -> Self {
+        Fence {
+            finished: BTreeMap::new(),
+            count: 0,
+            statuses: BTreeSet::new(),
+            read: None,
+            wrote: vec![false; bytes.div_ceil(4)],
+        }
+    }
+
+    /// The controller wrote the byte or word at `offset`.
+    pub(super) fn wrote(&mut self, offset: usize) {
+        self.wrote[offset / 4] = true;
+    }
+
+    /// The controller finished the word at `offset`.
+    pub(super) fn finish(&mut self, offset: usize) {
+        self.count += 1;
+        let _ = self.finished.insert(offset & !3, self.count);
+        let _ = self.statuses.insert(offset & !3);
+    }
+
+    /// The driver reads the byte or word at `offset`; what it got wrong
+    /// goes into `violations`.
+    pub(super) fn read(&mut self, offset: usize, violations: &mut Vec<String>) {
+        let word = offset & !3;
+        if let Some(when) = self.finished.remove(&word) {
+            if self.read.is_none_or(|(_, latest)| latest < when) {
+                self.read = Some((word, when));
+            }
+        } else if let Some((finished, _)) = self.read
+            && self.wrote[offset / 4]
+            && !self.statuses.contains(&word)
+        {
+            violations.push(format!(
+                "read {offset:#x} after the finished word at {finished:#x} with no barrier"
+            ));
+        }
+    }
+
+    /// The driver writes the word at `offset`, taking it back.
+    pub(super) fn write(&mut self, offset: usize) {
+        let _ = self.finished.remove(&(offset & !3));
+        self.wrote[offset / 4] = false;
+    }
+
+    /// The driver's barrier: what the controller finished before the
+    /// latest word read is seen whole after it.
+    pub(super) fn barrier(&mut self) {
+        if let Some((_, latest)) = self.read.take() {
+            self.finished.retain(|_, when| *when > latest);
+        }
     }
 }
 
@@ -1058,7 +1151,8 @@ impl Dma for Memory {
     }
     fn read32(&self, offset: usize) -> u32 {
         assert_eq!(offset % 4, 0, "an aligned word");
-        let model = self.0.borrow();
+        let model = &mut *self.0.borrow_mut();
+        model.fence.read(offset, &mut model.violations);
         u32::from_le_bytes(
             model.memory[offset..offset + 4]
                 .try_into()
@@ -1068,6 +1162,7 @@ impl Dma for Memory {
     fn write32(&mut self, offset: usize, value: u32) {
         assert_eq!(offset % 4, 0, "an aligned word");
         let mut model = self.0.borrow_mut();
+        model.fence.write(offset);
         model.memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         if value & (1 << 31) == 0 {
             let _ = model.activated.remove(&offset);
@@ -1077,15 +1172,21 @@ impl Dma for Memory {
         }
     }
     fn read8(&self, offset: usize) -> u8 {
-        self.0.borrow().memory[offset]
+        let model = &mut *self.0.borrow_mut();
+        model.fence.read(offset, &mut model.violations);
+        model.memory[offset]
     }
     fn write8(&mut self, offset: usize, value: u8) {
-        self.0.borrow_mut().memory[offset] = value;
+        let mut model = self.0.borrow_mut();
+        model.fence.write(offset);
+        model.memory[offset] = value;
     }
     fn device_address(&self, offset: usize) -> Option<u32> {
         (offset < AREA_BYTES).then(|| page_address(offset / 4096) + (offset % 4096) as u32)
     }
-    fn barrier(&self) {}
+    fn barrier(&self) {
+        self.0.borrow_mut().fence.barrier();
+    }
 }
 
 impl Clock for Time {
