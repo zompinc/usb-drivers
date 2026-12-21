@@ -59,6 +59,7 @@ pub mod ehci;
 pub mod hid;
 pub mod host;
 pub mod hub;
+mod iso;
 #[cfg(feature = "ohci")]
 pub mod ohci;
 pub mod report;
