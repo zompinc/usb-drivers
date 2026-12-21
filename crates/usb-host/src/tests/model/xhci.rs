@@ -42,8 +42,9 @@ pub(in crate::tests) const PORTS: usize = 4;
 const SLOTS: usize = 8;
 /// Scratchpad pages the controller asks for.
 pub(in crate::tests) const SCRATCHPAD: usize = 2;
-/// Pages of the area: the driver's fixed seven, the scratchpad, the pool.
-pub(in crate::tests) const AREA_PAGES: usize = 7 + SCRATCHPAD + 96;
+/// Pages of the area: the driver's fixed ones, the scratchpad, the pool.
+pub(in crate::tests) const AREA_PAGES: usize =
+    crate::xhci::FIXED_PAGES + SCRATCHPAD + crate::xhci::POOL_PAGES;
 
 const SUCCESS: u8 = 1;
 const TRANSACTION: u8 = 4;
@@ -74,6 +75,9 @@ struct Ep {
     state: EpState,
     kind: u32,
     max_packet: u32,
+    /// Max Burst Size: a high-speed periodic endpoint's transactions a
+    /// microframe past the first.
+    burst: u32,
     dequeue: u64,
     cycle: bool,
     /// An isochronous endpoint's interval, in microframes.
@@ -1029,10 +1033,28 @@ impl Xhci {
             if dequeue & 1 == 0 || !self.pages.contains(&(dequeue & !0xFFF)) {
                 self.violation(format!("endpoint {address:#x}'s ring is {dequeue:#x}"));
             }
+            let burst = (second >> 8) & 0xFF;
+            // 6.2.3.4: Max Burst Size on a high-speed periodic endpoint is
+            // its extra transactions, up to two; Mult is SuperSpeed's.
+            let periodic = is_isochronous(kind) || kind == 7 || kind == 3;
+            if burst > 2 || (burst > 0 && (speed != Speed::High || !periodic)) {
+                self.violation(format!("endpoint {address:#x} has max burst {burst}"));
+            }
+            if (zeroth >> 8) & 3 != 0 {
+                self.violation(format!(
+                    "endpoint {address:#x} has mult {}",
+                    (zeroth >> 8) & 3
+                ));
+            }
+            let esit = self.context(input, index, 4) >> 16;
+            if is_isochronous(kind) && esit != (second >> 16) * (burst + 1) {
+                self.violation(format!("endpoint {address:#x} has ESIT payload {esit}"));
+            }
             self.slots[slot].as_mut().expect("found above").eps[dci] = Ep {
                 state: EpState::Running,
                 kind,
                 max_packet: second >> 16,
+                burst,
                 dequeue: dequeue & !0xF,
                 cycle: true,
                 every: 1 << ((zeroth >> 16) & 0xFF).min(15),
@@ -1368,8 +1390,16 @@ impl Xhci {
             self.transfer_event(slot, dci, at, MISSED_SERVICE, asked as u32);
             return;
         }
-        if asked > ep.max_packet as usize {
+        let max_packet = ep.max_packet as usize;
+        if asked > max_packet * (ep.burst as usize + 1) {
             self.violation(format!("an isochronous TRB of {asked} bytes"));
+        }
+        // 4.11.2.3: a high-speed TD is one burst, of TLBPC + 1 packets.
+        let packets = asked.div_ceil(max_packet.max(1)).max(1);
+        if (control >> 7) & 3 != 0 || ((control >> 16) & 0xF) as usize != packets - 1 {
+            self.violation(format!(
+                "an isochronous TRB of {asked} bytes with control {control:#x}"
+            ));
         }
         let traffic = self.iso.entry((device, address)).or_default();
         let (code, left) = if ep.kind == ISOCH_IN {

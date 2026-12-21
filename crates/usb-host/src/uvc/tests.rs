@@ -110,25 +110,30 @@ fn the_pc_w3_has_mjpeg_and_yuy2_and_seven_alternate_settings() {
 #[test]
 fn the_smallest_alternate_setting_that_carries_the_payload_is_taken() {
     let camera = Camera::parse(&PC_W3).expect("a camera");
-    let setting = |payload, largest| {
+    let setting = |payload, largest, transactions| {
         camera
-            .alternate_for(payload, largest)
+            .alternate_for(payload, largest, transactions)
             .map(|(a, enough)| (a.setting, enough))
     };
-    assert_eq!(setting(100, 1024), Some((1, true)));
-    assert_eq!(setting(512, 1024), Some((2, true)));
-    assert_eq!(setting(600, 1024), Some((3, true)));
+    assert_eq!(setting(100, 1024, 1), Some((1, true)));
+    assert_eq!(setting(512, 1024, 1), Some((2, true)));
+    assert_eq!(setting(600, 1024, 1), Some((3, true)));
     assert_eq!(
-        setting(3072, 1024),
+        setting(3072, 1024, 1),
         Some((3, false)),
         "no more than one transaction"
     );
+    assert_eq!(setting(1100, 1024, 3), Some((4, true)), "2 x 768");
+    assert_eq!(setting(2500, 1024, 3), Some((6, true)), "3 x 896");
+    assert_eq!(setting(3072, 1024, 3), Some((7, true)));
+    assert_eq!(setting(1600, 1024, 2), Some((5, true)), "two at most");
+    assert_eq!(setting(3072, 1024, 2), Some((5, false)));
     assert_eq!(
-        setting(600, 512),
+        setting(600, 512, 3),
         Some((2, false)),
         "no more than the controller moves"
     );
-    assert_eq!(setting(100, 64), None);
+    assert_eq!(setting(100, 64, 3), None);
 }
 
 #[test]
@@ -365,7 +370,7 @@ fn an_alternate_of_no_bytes_is_never_taken() {
     bytes[at + 4] = 0;
     let camera = Camera::parse(&bytes).expect("a camera");
     assert_eq!(
-        camera.alternate_for(0, 1024).map(|(a, _)| a.setting),
+        camera.alternate_for(0, 1024, 1).map(|(a, _)| a.setting),
         Some(2)
     );
 }

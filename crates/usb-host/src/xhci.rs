@@ -282,11 +282,12 @@ const EVENT_RING: usize = 4 * PAGE;
 const INPUT_CONTEXT: usize = 5 * PAGE;
 const CONTROL_BUFFER: usize = 6 * PAGE;
 /// Pages before the scratchpad pages.
-const FIXED_PAGES: usize = 7;
+pub(crate) const FIXED_PAGES: usize = 7;
 /// The most scratchpad pages one array page names.
 const MAX_SCRATCHPAD: usize = PAGE / 8;
-/// Pages in the pool.
-const POOL_PAGES: usize = 96;
+/// Pages in the pool: 1.25 MiB, two of the largest isochronous endpoints
+/// ([`isochronous::ISO_PAGES`] each) and the rest.
+pub(crate) const POOL_PAGES: usize = 320;
 /// The most pages [`area_bytes`] ever asks for.
 pub const MAX_AREA_PAGES: usize = FIXED_PAGES + MAX_SCRATCHPAD + POOL_PAGES;
 
@@ -2214,6 +2215,10 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
 
     fn iso_bytes(&self) -> usize {
         crate::host::ISO_BYTES
+    }
+
+    fn iso_transactions(&self) -> u16 {
+        3
     }
 
     fn iso_write(&mut self, iso: usize, packet: &[u8]) -> bool {

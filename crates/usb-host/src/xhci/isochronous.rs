@@ -5,8 +5,11 @@
 //!
 //! Each isochronous endpoint has a ring of its own and up to
 //! [`ISO_PAGES`] pages of buffers, each page cut into slots of the
-//! endpoint's packet rounded up to a power of two, from 64 bytes to
-//! [`ISO_BYTES`]: up to [`ISO_SLOTS`] of them. A TRB takes a free slot
+//! most bytes an interval carries, rounded up to a power of two, from 64
+//! bytes to a page: up to [`ISO_SLOTS`] of them. A high-speed endpoint of
+//! two or three transactions a microframe ([`ISO_INTERVAL_BYTES`] at most)
+//! has them in one TD, whose packet count the TRB gives (TLBPC, 4.11.2.3).
+//!  A TRB takes a free slot
 //! when it is queued, and a slot is free again once its OUT packet moved,
 //! or the reader took its IN packet. Every Isoch TRB is one interval's packet, with
 //! Start Isoch ASAP set, so neither side names a frame: the controller
@@ -37,8 +40,8 @@
 //! # Riding out a busy processor
 //!
 //! The controller moves every packet itself; the processor only has to
-//! keep the queues topped up. For packets up to 512 bytes, both queues are
-//! 12 ms deep, so a program can spend up to about 10 ms elsewhere, such as
+//! keep the queues topped up. For intervals up to 1024 bytes, both queues
+//! are 12 ms deep (6 ms, with 8 ms held, for larger ones), so a program can spend up to about 10 ms elsewhere, such as
 //! reading an SD card, and lose
 //! no interval either way: the IN requests already queued go on capturing,
 //! and the packets wait in [`ISO_HELD`]. A program chooses how much of the
@@ -55,15 +58,16 @@ use super::{
     CODE_SUCCESS, Controller, EP_PACKET_SHIFT, EP_TYPE_SHIFT, LINK_INDEX, PAGE, Ring, TRB_BYTES,
     TRB_CONFIGURE_ENDPOINT, TRB_IOC, TRB_SHORT, TRB_TYPE_SHIFT, Trouble,
 };
-use crate::host::{Endpoint, Error, ISO_BYTES, Target};
+use crate::host::{Endpoint, Error, ISO_BYTES, ISO_INTERVAL_BYTES, Target};
 use crate::iso::{Buffers, Held};
 use crate::usb::Speed;
 use crate::{Clock, Dma, Registers};
 
 /// The most isochronous endpoints open at once: a headset's two.
 pub const MAX_ISOS: usize = 4;
-/// The most pages of an endpoint's buffers: 128 KiB, a third of the pool.
-pub(super) const ISO_PAGES: usize = 32;
+/// The most pages of an endpoint's buffers: 512 KiB, two fifths of the
+/// pool.
+pub(super) const ISO_PAGES: usize = 128;
 /// The smallest slot.
 const MIN_SLOT: usize = 64;
 /// The most slots an endpoint has.
@@ -84,13 +88,19 @@ const EP_ISOCH_OUT: u32 = 1;
 const EP_ISOCH_IN: u32 = 5;
 /// The completion code of a TD the controller could not run in time.
 const CODE_MISSED_SERVICE: u8 = 23;
+/// An endpoint context's Max Burst Size: on a high-speed periodic
+/// endpoint, its transactions a microframe past the first (6.2.3.4).
+const EP_BURST_SHIFT: u32 = 8;
+/// An Isoch TRB's Transfer Last Burst Packet Count: the TD's packets less
+/// one, as a high-speed TD is a single burst (4.11.2.3).
+const TRB_TLBPC_SHIFT: u32 = 16;
 
 const _: () = assert!(
     ISO_IN_QUEUED + ISO_HELD < ISO_SLOTS && ISO_OUT_QUEUED < LINK_INDEX,
     "a TRB always finds a free slot, and the ring room for it"
 );
 const _: () = assert!(
-    ISO_BYTES <= PAGE && PAGE.is_multiple_of(ISO_BYTES) && ISO_SLOTS <= 1 << 8,
+    ISO_INTERVAL_BYTES.next_power_of_two() <= PAGE && ISO_SLOTS <= 1 << 8,
     "a slot never crosses a page, and is counted in a byte"
 );
 const _: () = assert!(
@@ -114,8 +124,10 @@ pub(super) struct Iso {
     used: Buffers<{ ISO_SLOTS / 32 }>,
     /// The slot each ring index's TRB moves.
     slot_of: [u8; LINK_INDEX],
-    /// The endpoint's largest packet.
+    /// The most bytes an interval carries: an IN request's length.
     length: usize,
+    /// The bytes of one of its packets.
+    packet: usize,
     /// The ring index of the oldest TRB the controller holds.
     oldest: usize,
     /// TRBs the controller holds.
@@ -170,6 +182,25 @@ fn interval(speed: Speed, interval: u8) -> u32 {
     }
 }
 
+/// An endpoint's packet and the most bytes an interval carries, or
+/// [`Error::TooLong`] for one this driver does not move: a packet of
+/// nothing or past [`ISO_BYTES`], several transactions a microframe other
+/// than on a high-speed endpoint, or the reserved fourth.
+fn sizes(target: &Target, endpoint: &Endpoint) -> Result<(usize, usize), Error> {
+    let packet = usize::from(endpoint.packet());
+    let transactions = endpoint.transactions();
+    if packet == 0
+        || packet > ISO_BYTES
+        || transactions > 3
+        || (transactions > 1 && target.speed != Speed::High)
+        || endpoint.number == 0
+        || endpoint.number > 15
+    {
+        return Err(Error::TooLong);
+    }
+    Ok((packet, endpoint.bytes() as usize))
+}
+
 impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     pub(super) fn open_iso_endpoint(
         &mut self,
@@ -177,10 +208,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         endpoint: &Endpoint,
         inward: bool,
     ) -> Result<usize, Error> {
-        let length = usize::from(endpoint.max_packet);
-        if length == 0 || length > ISO_BYTES || endpoint.number == 0 || endpoint.number > 15 {
-            return Err(Error::TooLong);
-        }
+        let (packet, length) = sizes(target, endpoint)?;
         let index = self
             .isos
             .iter()
@@ -217,19 +245,21 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             .input_endpoint(
                 dci,
                 kind,
-                endpoint.max_packet,
+                endpoint.packet(),
                 interval(target.speed, endpoint.interval),
                 &ring,
                 // The average TD, and above it the most an interval carries:
-                // a packet.
-                u32::from(endpoint.max_packet) | (u32::from(endpoint.max_packet) << 16),
+                // a TD.
+                endpoint.bytes() | (endpoint.bytes() << 16),
             )
             .and_then(|()| {
                 // An isochronous endpoint's error count is 0: it never
                 // retries (Table 6-9's note on CErr).
                 self.memory.write32(
                     self.context(super::INPUT_CONTEXT, usize::from(dci) + 1, 1),
-                    (kind << EP_TYPE_SHIFT) | (u32::from(endpoint.max_packet) << EP_PACKET_SHIFT),
+                    (kind << EP_TYPE_SHIFT)
+                        | (u32::from(endpoint.transactions() - 1) << EP_BURST_SHIFT)
+                        | (u32::from(endpoint.packet()) << EP_PACKET_SHIFT),
                 );
                 self.memory.barrier();
                 let input = self.input_address()?;
@@ -257,6 +287,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             used: Buffers::first(slots),
             slot_of: [0; LINK_INDEX],
             length,
+            packet,
             oldest: 0,
             queued: 0,
             queue: (slots * 3 / 8).min(if inward {
@@ -308,11 +339,16 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             // Interrupt on a short packet too: it ends the TD the same way.
             None => (iso.length, TRB_SHORT),
         };
+        let packets = length.div_ceil(iso.packet).max(1) as u32;
         let _ = self.enqueue(
             &mut iso.ring,
             address,
             length as u32,
-            (TRB_ISOCH << TRB_TYPE_SHIFT) | TRB_IOC | TRB_SIA | extra,
+            (TRB_ISOCH << TRB_TYPE_SHIFT)
+                | TRB_IOC
+                | TRB_SIA
+                | extra
+                | ((packets - 1) << TRB_TLBPC_SHIFT),
         );
         iso.queued += 1;
         true

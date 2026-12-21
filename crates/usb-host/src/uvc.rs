@@ -107,22 +107,32 @@ pub struct Alternate {
 }
 
 impl Alternate {
+    /// Its endpoint, which is endpoint `number`.
+    #[must_use]
+    pub const fn endpoint(&self, number: u8) -> Endpoint {
+        Endpoint {
+            number,
+            max_packet: self.max_packet,
+            interval: self.interval,
+        }
+    }
+
     /// The bytes of one packet.
     #[must_use]
     pub const fn packet(&self) -> u16 {
-        self.max_packet & 0x7FF
+        self.endpoint(0).packet()
     }
 
     /// Transactions a (micro)frame.
     #[must_use]
     pub const fn transactions(&self) -> u16 {
-        1 + ((self.max_packet >> 11) & 3)
+        self.endpoint(0).transactions()
     }
 
     /// The most bytes an interval carries.
     #[must_use]
     pub const fn bytes(&self) -> u32 {
-        self.packet() as u32 * self.transactions() as u32
+        self.endpoint(0).bytes()
     }
 }
 
@@ -306,15 +316,20 @@ impl Camera {
     }
 
     /// The alternate setting to stream `payload` bytes an interval with,
-    /// in one transaction of at most `largest` bytes: the smallest that
-    /// carries it, or failing that the largest there is, and whether it
-    /// carries it.
+    /// in packets of at most `largest` bytes and at most `transactions` of
+    /// them a microframe: the smallest that carries it, or failing that the
+    /// largest there is, and whether it carries it.
     #[must_use]
-    pub fn alternate_for(&self, payload: u32, largest: usize) -> Option<(Alternate, bool)> {
+    pub fn alternate_for(
+        &self,
+        payload: u32,
+        largest: usize,
+        transactions: u16,
+    ) -> Option<(Alternate, bool)> {
         let usable = self.alternates().iter().filter(|a| {
             a.setting != 0
                 && a.packet() > 0
-                && a.transactions() == 1
+                && a.transactions() <= transactions
                 && usize::from(a.packet()) <= largest
         });
         let fits = usable
@@ -560,7 +575,8 @@ pub enum Error {
     NotCamera,
     /// The camera's probe answer was too short to read.
     Probe,
-    /// No alternate setting fits a transaction the controller moves.
+    /// No alternate setting has packets and transactions the controller
+    /// moves.
     NoBandwidth,
 }
 
@@ -671,13 +687,9 @@ impl Webcam {
         )?;
         let (alternate, enough) = self
             .camera
-            .alternate_for(probe.max_payload, hc.iso_bytes())
+            .alternate_for(probe.max_payload, hc.iso_bytes(), hc.iso_transactions())
             .ok_or(Error::NoBandwidth)?;
-        let endpoint = Endpoint {
-            number: self.camera.endpoint & 0x0F,
-            max_packet: alternate.packet(),
-            interval: alternate.interval,
-        };
+        let endpoint = alternate.endpoint(self.camera.endpoint & 0x0F);
         let iso = hc.open_iso(&self.target, &endpoint, true)?;
         let selected = hc.control(
             &self.target,
