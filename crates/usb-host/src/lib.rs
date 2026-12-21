@@ -15,7 +15,9 @@
 //!
 //! * [`host`]: what the bus asks of a controller, whichever it is;
 //! * `ehci` (feature `ehci`): that controller -- its reset, its two
-//!   schedules, control transfers, and interrupt pipes polled every frame;
+//!   schedules, control transfers, interrupt pipes polled every frame, and
+//!   high-speed isochronous endpoints, as the call recorder's earphones on
+//!   the Orange Pi's host port need;
 //! * `ohci` (feature `ohci`): the full- and low-speed controller beside an
 //!   EHCI -- control transfers, interrupt pipes and isochronous endpoints,
 //!   polled, as a full-speed headset on the Orange Pi's host port needs;

@@ -19,7 +19,8 @@ bus = ["ehci", "hid", "storage", "dep:ferrix-usbif"]
 # Boot-protocol keyboards and mice, as the events of ferrix's input core
 # (`ferrix-inputctl`) with Linux's input codes (`ferrix-linux-abi`).
 hid = ["dep:ferrix-inputctl", "dep:ferrix-linux-abi"]
-# EHCI, the USB 2 host controller before xHCI.
+# EHCI, the USB 2 host controller before xHCI, with high-speed isochronous
+# endpoints.
 ehci = []
 # OHCI, the full- and low-speed controller beside an EHCI, with
 # isochronous endpoints.
