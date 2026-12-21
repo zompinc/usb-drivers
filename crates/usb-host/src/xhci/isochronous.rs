@@ -149,7 +149,7 @@ impl Iso {
         self.missed = self.missed.saturating_add(1);
     }
 
-    /// Keep the IN packet read into ring index `at` for the reader,
+    /// Keep the IN packet read into slot `slot` for the reader,
     /// dropping the oldest if every place is taken.
     fn hold(&mut self, slot: usize, len: usize) {
         if let Some(dropped) = self.held.push(slot, len) {
@@ -336,41 +336,81 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             CODE_STOPPED..=CODE_STOPPED_SHORT => {}
             _ if iso.queued == 0 => {}
             _ => {
-                let at = iso.oldest;
-                let expected = self
-                    .address(iso.ring.page + at * TRB_BYTES)
-                    .is_ok_and(|address| address == pointer);
                 let good = matches!(code, CODE_SUCCESS | CODE_SHORT_PACKET);
-                // A missed service is a lost interval, counted below, not
-                // trouble to tell anyone about.
-                if (!good && code != CODE_MISSED_SERVICE) || !expected {
-                    self.note_trouble(Trouble {
-                        slot: iso.target.slot,
-                        endpoint: iso.dci,
-                        code,
-                        known: expected,
-                    });
-                }
-                let slot = iso.slot_at(at);
-                iso.oldest = (at + 1) % LINK_INDEX;
-                iso.queued -= 1;
-                if !good {
-                    // A missed service, or a packet lost on the bus.
-                    iso.miss();
-                }
-                if iso.inward && good {
-                    iso.hold(slot, iso.length.saturating_sub(left as usize));
-                } else {
-                    iso.used.give(slot);
-                }
-                if iso.inward {
-                    self.queue_iso(&mut iso, None);
-                    self.ring_doorbell(iso.target.slot, iso.dci);
+                match self.queued_at(&iso, pointer) {
+                    // A missed service that names no TD: the controller fell
+                    // behind and passed over some, which the next event
+                    // after them shows (xHCI 4.10.3.2). Anything else naming
+                    // none of ours is trouble, and retires nothing.
+                    None => {
+                        if code != CODE_MISSED_SERVICE {
+                            self.note_trouble(Trouble {
+                                slot: iso.target.slot,
+                                endpoint: iso.dci,
+                                code,
+                                known: false,
+                            });
+                        }
+                    }
+                    Some(position) => {
+                        // A missed service is a lost interval, counted as
+                        // it retires, not trouble to tell anyone about.
+                        if !good && code != CODE_MISSED_SERVICE {
+                            self.note_trouble(Trouble {
+                                slot: iso.target.slot,
+                                endpoint: iso.dci,
+                                code,
+                                known: true,
+                            });
+                        }
+                        // The TDs before it were passed over: each a lost
+                        // interval.
+                        for _ in 0..position {
+                            self.retire_iso(&mut iso, false, 0);
+                        }
+                        self.retire_iso(&mut iso, good, left);
+                        if iso.inward {
+                            self.ring_doorbell(iso.target.slot, iso.dci);
+                        }
+                    }
                 }
             }
         }
         if let Some(entry) = self.isos.get_mut(index) {
             *entry = Some(iso);
+        }
+    }
+
+    /// How far into the TDs the controller holds the one at `pointer` is,
+    /// if it is one of them.
+    fn queued_at(&self, iso: &Iso, pointer: u64) -> Option<usize> {
+        let base = self.address(iso.ring.page).ok()?;
+        let offset = usize::try_from(pointer.checked_sub(base)?).ok()?;
+        let index = Some(offset / TRB_BYTES)
+            .filter(|&index| offset % TRB_BYTES == 0 && index < LINK_INDEX)?;
+        let position = (index + LINK_INDEX - iso.oldest) % LINK_INDEX;
+        (position < iso.queued).then_some(position)
+    }
+
+    /// The oldest TD the controller holds is done: `good`, with `left`
+    /// bytes of it unmoved, or lost. Its slot goes to the reader or back to
+    /// the pool, and an IN endpoint queues a request in its place.
+    fn retire_iso(&mut self, iso: &mut Iso, good: bool, left: u32) {
+        let slot = iso.slot_at(iso.oldest);
+        iso.oldest = (iso.oldest + 1) % LINK_INDEX;
+        iso.queued -= 1;
+        if !good {
+            // A missed service, a packet lost on the bus, or one passed
+            // over.
+            iso.miss();
+        }
+        if iso.inward && good {
+            iso.hold(slot, iso.length.saturating_sub(left as usize));
+        } else {
+            iso.used.give(slot);
+        }
+        if iso.inward {
+            self.queue_iso(iso, None);
         }
     }
 
