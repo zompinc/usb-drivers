@@ -355,6 +355,12 @@ impl Link {
         bulk.set_zero_length_packets(BULK_IN, last);
         self.piece_sent +=
             done(bulk.write(BULK_IN, part(&self.piece, self.piece_sent, self.piece_len)));
+        if last && self.piece_sent < self.piece_len {
+            // The controller took part of the last piece: what it took is
+            // not the container's end, so it must not end with an empty
+            // packet. The rest's write turns them back on.
+            bulk.set_zero_length_packets(BULK_IN, false);
+        }
         if last && self.piece_sent == self.piece_len {
             self.sending = Sending::Response;
         }
