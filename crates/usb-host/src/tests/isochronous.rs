@@ -761,10 +761,70 @@ mod camera {
             .open_iso(&target, &other(3), true)
             .expect("another third");
         assert_eq!(hc.open_iso(&target, &other(4), true), Err(Error::Memory));
+        let small = Endpoint {
+            number: 5,
+            max_packet: 64,
+            interval: 1,
+        };
+        let refused_gave_back = hc.open_iso(&target, &small, true);
+        assert!(refused_gave_back.is_ok(), "{refused_gave_back:?}");
         hc.close_iso(second);
         let again = hc.open_iso(&target, &other(3), true);
         assert!(again.is_ok(), "the pages came back: {again:?}");
         hc.close_iso(first);
+    }
+
+    /// Read for `n` milliseconds after trouble was set on the model, then
+    /// be away 5 ms, which only a whole queue rides out, then read 10 more:
+    /// the packets before those 10, and theirs.
+    fn after(
+        bench: &Xhci,
+        hc: &mut <Xhci as Bench>::Hc,
+        iso: usize,
+        n: usize,
+    ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let during = reading(bench, hc, n, iso);
+        bench.sleep(5 * MILLISECOND);
+        let later = reading(bench, hc, 10, iso);
+        (during, later)
+    }
+
+    #[test]
+    fn a_stream_goes_on_after_more_missed_services_than_its_slack() {
+        let (bench, mut hc, target) = board();
+        let iso = hc.open_iso(&target, &VIDEO, true).expect("open");
+        let mut packets = reading(&bench, &mut hc, 2, iso);
+        bench.0.borrow_mut().iso_missed = 100;
+        let (during, later) = after(&bench, &mut hc, iso, 20);
+        packets.extend(during);
+        packets.extend(later.iter().cloned());
+        assert!(
+            later.len() >= 75,
+            "still a packet a microframe: {}",
+            later.len()
+        );
+        assert!(in_order(&packets, 0), "no stale packet");
+        assert_eq!(hc.iso_missed(iso), 100);
+        no_violations(&bench);
+    }
+
+    #[test]
+    fn a_stream_goes_on_after_the_controller_skips_tds() {
+        let (bench, mut hc, target) = board();
+        let iso = hc.open_iso(&target, &VIDEO, true).expect("open");
+        let mut packets = reading(&bench, &mut hc, 2, iso);
+        bench.0.borrow_mut().iso_skipped = 10;
+        let (during, later) = after(&bench, &mut hc, iso, 20);
+        packets.extend(during);
+        packets.extend(later.iter().cloned());
+        assert!(
+            later.len() >= 75,
+            "still a packet a microframe: {}",
+            later.len()
+        );
+        assert!(in_order(&packets, 0), "no stale packet");
+        assert_eq!(hc.iso_missed(iso), 10);
+        no_violations(&bench);
     }
 
     #[test]
