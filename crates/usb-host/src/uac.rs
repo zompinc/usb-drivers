@@ -1,12 +1,12 @@
 //! USB Audio Class 2.0 devices as a host drives them: a headset's
-//! microphone and earpiece, which the call recorder bridges to the phone.
+//! microphone and earpiece.
 //!
 //! 1. [`Headset::parse`] reads the configuration: the audio control
 //!    interface's clock sources, terminals and feature units, and each
 //!    streaming interface's alternate settings. For each direction it takes
 //!    the first setting with 16-bit samples and an isochronous endpoint.
-//! 1. [`set_sample_rate`] sets each stream's clock source, 48 kHz for the
-//!    call recorder; [`set_mute`] unmutes its feature unit, if it has one.
+//! 1. [`set_sample_rate`] sets each stream's clock source, such as to
+//!    48 kHz; [`set_mute`] unmutes its feature unit, if it has one.
 //! 1. The host opens each stream's isochronous endpoint, then
 //!    [`set_interface`] selects its alternate setting, and the device
 //!    starts moving samples: [`Stream::frames_per_interval`] each interval,

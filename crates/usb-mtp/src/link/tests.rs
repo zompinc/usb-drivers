@@ -83,7 +83,7 @@ impl Store for Card {
 
 const IDENTITY: Identity = Identity {
     manufacturer: "Zomp",
-    model: "Call Recorder",
+    model: "Model Device",
     version: "1.0",
     serial: "1",
 };

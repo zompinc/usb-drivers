@@ -1672,7 +1672,7 @@ const fn is_isochronous(kind: u32) -> bool {
     kind == ISOCH_IN || kind == ISOCH_OUT
 }
 
-/// The call recorder's earphones, high-speed USB audio: a control
+/// USB-C earphones (`3302:3b77`), high-speed USB audio: a control
 /// interface, a microphone on interface 1 (isochronous IN 0x83, 24 bytes a
 /// microframe) and an earpiece on interface 2 (isochronous OUT 0x03, 48
 /// bytes), each stream at alternate setting 1.

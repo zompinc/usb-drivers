@@ -146,7 +146,7 @@ impl Store for Card {
 
 const IDENTITY: Identity = Identity {
     manufacturer: "Zomp",
-    model: "Call Recorder",
+    model: "Model Device",
     version: "1.0",
     serial: "1234",
 };
@@ -250,7 +250,7 @@ fn device_info_lists_the_operations_and_identity() {
         strings.push(s);
         at = next;
     }
-    assert_eq!(strings, ["Zomp", "Call Recorder", "1.0", "1234"]);
+    assert_eq!(strings, ["Zomp", "Model Device", "1.0", "1234"]);
     assert_eq!(at, d.len());
 }
 
