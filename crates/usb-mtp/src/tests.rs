@@ -236,6 +236,9 @@ fn device_info_lists_the_operations_and_identity() {
     let events = u32_at(&d, at) as usize;
     let listed: Vec<u16> = (0..events).map(|i| u16_at(&d, at + 4 + 2 * i)).collect();
     assert_eq!(listed, EVENTS);
+    // Windows acts only on listed events: ObjectRemoved, for a file the
+    // device deletes on its own.
+    assert!(listed.contains(&0x4003), "ObjectRemoved listed");
     at += 4 + 2 * events;
     for _ in 0..2 {
         assert_eq!(u32_at(&d, at), 0);

@@ -76,12 +76,20 @@ pub mod op {
 pub mod event {
     /// A new object, such as a recording just started.
     pub const OBJECT_ADDED: u16 = 0x4002;
+    /// An object is gone, such as a file the device deleted on its own.
+    pub const OBJECT_REMOVED: u16 = 0x4003;
     /// An object's info changed, such as a recording's size once saved.
     pub const OBJECT_INFO_CHANGED: u16 = 0x4007;
 }
 
 /// The events the responder sends, as the device info lists them.
-const EVENTS: [u16; 2] = [event::OBJECT_ADDED, event::OBJECT_INFO_CHANGED];
+/// A host acts only on events listed there: Windows drops an unlisted
+/// `ObjectRemoved`, and keeps showing the object.
+const EVENTS: [u16; 3] = [
+    event::OBJECT_ADDED,
+    event::OBJECT_REMOVED,
+    event::OBJECT_INFO_CHANGED,
+];
 
 /// Response codes.
 pub mod response {
