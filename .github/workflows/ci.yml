@@ -43,8 +43,9 @@ jobs:
         run: |
           if ! git ls-files -z -- ':!.github/workflows/ci.yml' | xargs -0 perl -0777 -ne '
               while (/call[\s\/!#*_.-]*recorder|call[\s_-]*bridge|callrec/gi) {
+                my $line = 1 + (substr($_, 0, $-[0]) =~ tr/\n//);
                 (my $name = $&) =~ s/\s+/ /g;
-                printf "%s:%d: %s\n", $ARGV, 1 + (substr($_, 0, $-[0]) =~ tr/\n//), $name;
+                printf "%s:%d: %s\n", $ARGV, $line, $name;
                 $found = 1;
               }
               END { exit($found ? 1 : 0) }'; then
