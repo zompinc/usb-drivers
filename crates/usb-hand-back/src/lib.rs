@@ -1,6 +1,6 @@
 //! A way for the PC to send a program back to the resident loader while
-//! the program's own USB device is on the bus, as the call bridge's
-//! headset is: a vendor interface with no endpoints, and one vendor
+//! the program's own USB device is on the bus, such as a headset it
+//! presents: a vendor interface with no endpoints, and one vendor
 //! request to it, [`HAND_BACK`].
 //!
 //! Windows lets a program send a vendor request only through a driver such

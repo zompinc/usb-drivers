@@ -36,6 +36,23 @@ jobs:
       - name: Format
         run: cargo fmt --check
 
+      # A library below the applications built on it names none of them
+      # (AGENTS.md). The names in use, outside this file:
+      # Whole files, so a name a comment wraps across two lines is found too.
+      - name: No application names
+        run: |
+          if ! git ls-files -z -- ':!.github/workflows/ci.yml' | xargs -0 perl -0777 -ne '
+              while (/call[\s\/!#*_.-]*recorder|call[\s_-]*bridge|callrec/gi) {
+                my $line = 1 + (substr($_, 0, $-[0]) =~ tr/\n//);
+                (my $name = $&) =~ s/\s+/ /g;
+                printf "%s:%d: %s\n", $ARGV, $line, $name;
+                $found = 1;
+              }
+              END { exit($found ? 1 : 0) }'; then
+            echo "::error::an application is named above; describe the feature generically"
+            exit 1
+          fi
+
       - name: Test
         run: cargo test --workspace --locked
 
