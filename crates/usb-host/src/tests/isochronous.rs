@@ -272,6 +272,30 @@ fn an_earpiece_that_runs_dry_waits_for_its_next_packet<B: Bench>() {
     no_violations(&bench);
 }
 
+fn a_writer_that_fills_the_queue_finds_room_after_each_service<B: Bench>() {
+    // As a program that writes while there is room, then services.
+    let (bench, mut hc, target) = board::<B>();
+    let earpiece = hc.open_iso(&target, &EARPIECE, false).expect("OUT");
+    let mut sent = 0;
+    for _ in 0..100 {
+        while hc.iso_room(earpiece) > 0 {
+            assert!(hc.iso_write(earpiece, &packet(sent, 24)), "room, so taken");
+            sent += 1;
+        }
+        milliseconds(&bench, &mut hc, 1);
+    }
+    let got = received(&bench);
+    // All but the last millisecond or so, which may still be queued.
+    assert!(
+        got.len() >= 98 * 8,
+        "a packet each microframe: {}",
+        got.len()
+    );
+    assert!(got.iter().enumerate().all(|(n, p)| *p == packet(n, 24)));
+    assert!(hc.iso_missed(earpiece) <= 1, "{}", hc.iso_missed(earpiece));
+    no_violations(&bench);
+}
+
 fn both_streams_ride_out_10_ms_without_the_processor<B: Bench>() {
     // As when the program spends that long reading the SD card.
     let (bench, mut hc, target) = board::<B>();
@@ -656,6 +680,11 @@ macro_rules! on {
             #[test]
             fn an_earpiece_that_runs_dry_waits_for_its_next_packet() {
                 super::an_earpiece_that_runs_dry_waits_for_its_next_packet::<$bench>();
+            }
+
+            #[test]
+            fn a_writer_that_fills_the_queue_finds_room_after_each_service() {
+                super::a_writer_that_fills_the_queue_finds_room_after_each_service::<$bench>();
             }
 
             #[test]

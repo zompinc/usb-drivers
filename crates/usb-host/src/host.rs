@@ -593,6 +593,11 @@ pub trait Host {
     /// [`Host::iso_read`]; a reader that falls behind loses the oldest.
     /// OUT: [`Host::iso_write`] queues one interval's packet.
     ///
+    /// What the controller finished is taken off it by [`Host::service`],
+    /// which the program calls more often than the endpoint's queue lasts.
+    /// Until it does, a full OUT queue stays full and an IN endpoint has
+    /// nothing new to read, on every controller.
+    ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] from a controller without isochronous
@@ -617,13 +622,15 @@ pub trait Host {
         false
     }
 
-    /// How many packets [`Host::iso_write`] would take now on `iso`.
+    /// How many packets [`Host::iso_write`] would take on `iso`, as of the
+    /// last [`Host::service`]: a full queue has room again only after it.
     fn iso_room(&self, iso: usize) -> usize {
         let _ = iso;
         0
     }
 
-    /// Packets queued on isochronous OUT endpoint `iso` and not yet sent.
+    /// Packets queued on isochronous OUT endpoint `iso` and not yet sent,
+    /// as of the last [`Host::service`].
     fn iso_queued(&self, iso: usize) -> usize {
         let _ = iso;
         0
