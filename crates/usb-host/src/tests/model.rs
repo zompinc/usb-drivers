@@ -51,6 +51,26 @@ pub(in crate::tests) struct IsoTraffic {
     last: Option<u64>,
 }
 
+impl IsoTraffic {
+    /// A packet moved in (micro)frame `at`: one that did not follow the
+    /// last ran dry between them.
+    pub(super) fn moved(&mut self, at: u64) {
+        if self.last.is_some_and(|last| last + 1 != at) {
+            self.dry += 1;
+        }
+        self.last = Some(at);
+    }
+
+    /// A frame ended at (micro)frame `last`: a stream that had nothing in
+    /// it ran dry.
+    pub(super) fn end(&mut self, last: u64) {
+        if self.last.is_some_and(|at| at < last) {
+            self.dry += 1;
+            self.last = None;
+        }
+    }
+}
+
 const CAPLENGTH: u32 = 0x10;
 const OP: u32 = CAPLENGTH;
 
@@ -501,10 +521,7 @@ impl Model {
             }
             let short = self.iso_short;
             let traffic = self.iso.entry((device, endpoint)).or_default();
-            if traffic.last.is_some_and(|last| last + 1 != at) {
-                traffic.dry += 1;
-            }
-            traffic.last = Some(at);
+            traffic.moved(at);
             let n = traffic.sent;
             let moved = if inward {
                 traffic.sent += 1;
@@ -530,7 +547,7 @@ impl Model {
 
     /// The `wMaxPacketSize` of isochronous endpoint `endpoint` of `device`,
     /// if its configuration has one.
-    fn iso_endpoint(&self, device: usize, endpoint: u8) -> Option<usize> {
+    pub(super) fn iso_endpoint(&self, device: usize, endpoint: u8) -> Option<usize> {
         let bytes = &self.devices[device].configuration;
         let mut at = 0;
         while at + 7 <= bytes.len() {
@@ -551,10 +568,7 @@ impl Model {
     fn end_iso_frame(&mut self) {
         let last = self.frame * 8 + 7;
         for traffic in self.iso.values_mut() {
-            if traffic.last.is_some_and(|at| at < last) {
-                traffic.dry += 1;
-                traffic.last = None;
-            }
+            traffic.end(last);
         }
     }
 

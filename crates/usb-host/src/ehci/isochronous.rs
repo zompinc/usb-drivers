@@ -174,9 +174,7 @@ const FURTHEST: u32 = (((ISO_FRAMES + 1) << (MAX_INTERVAL - 4)) + 4) as u32;
 /// only as far as a packet is ever queued, so one left from before an
 /// absence of up to 2.048 s, less that, counts as gone by.
 const fn gone_by(now: u32, frame: u32, frames: u32) -> bool {
-    let ahead = frame.wrapping_sub(now) & FRAME_MASK;
-    let behind = now.wrapping_sub(frame) & FRAME_MASK;
-    behind >= frames && !(ahead > 0 && ahead <= FURTHEST)
+    crate::iso::gone_by(now, frame, frames, FRAME_MASK, FURTHEST)
 }
 
 impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {

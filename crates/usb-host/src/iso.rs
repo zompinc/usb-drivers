@@ -170,6 +170,17 @@ impl Schedule {
     }
 }
 
+/// Whether (micro)frame `at` went by at least `by` of them ago, on a
+/// counter that comes round at `mask + 1`, when nothing is ever queued
+/// more than `furthest` ahead: one that far ahead or less is to come,
+/// and one further is left from before the counter came round.
+#[cfg(feature = "ehci")]
+pub(crate) const fn gone_by(now: u32, at: u32, by: u32, mask: u32, furthest: u32) -> bool {
+    let ahead = at.wrapping_sub(now) & mask;
+    let behind = now.wrapping_sub(at) & mask;
+    behind >= by && !(ahead > 0 && ahead <= furthest)
+}
+
 #[cfg(test)]
 mod tests {
     use std::vec::Vec;
