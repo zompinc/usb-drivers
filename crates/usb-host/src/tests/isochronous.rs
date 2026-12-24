@@ -811,6 +811,33 @@ fn dwc2_never_puts_out_a_descriptor_the_core_may_be_reading() {
 }
 
 #[test]
+fn dwc2_takes_no_packet_for_missed_on_one_frame_number_read_ahead() {
+    // As the ESP32-P4's core now and then reads HFNUM two microframes
+    // ahead, once.
+    let (bench, mut hc, target) = board::<Dwc2>();
+    let microphone = hc.open_iso(&target, &MICROPHONE, true).expect("IN");
+    let earpiece = hc.open_iso(&target, &EARPIECE, false).expect("OUT");
+    let mut sent = 0;
+    milliseconds(&bench, &mut hc, 2);
+    bench.0.borrow().hfnum_jumps.set(20);
+    for _ in 0..100 {
+        while hc.iso_room(earpiece) > 0 {
+            assert!(hc.iso_write(earpiece, &packet(sent, 24)), "taken");
+            sent += 1;
+        }
+        let _ = read_all(&mut hc, microphone);
+        // A microframe more than a millisecond, so the reads come in every
+        // microframe of a frame in turn.
+        bench.sleep(MILLISECOND * 9 / 8);
+        hc.service(|_| {}).expect("the controller runs");
+    }
+    assert_eq!(bench.0.borrow().hfnum_jumps.get(), 0, "every jump read");
+    assert_eq!(hc.iso_missed(microphone), 0);
+    assert_eq!(hc.iso_missed(earpiece), 0);
+    no_violations(&bench);
+}
+
+#[test]
 fn dwc2_starts_a_stream_again_after_the_core_halts_it() {
     let (bench, mut hc, target) = board::<Dwc2>();
     let microphone = hc.open_iso(&target, &MICROPHONE, true).expect("IN");

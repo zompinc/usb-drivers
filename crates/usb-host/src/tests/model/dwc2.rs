@@ -144,6 +144,13 @@ pub(in crate::tests) struct Dwc2 {
     pub(in crate::tests) iso: BTreeMap<(usize, u8), IsoTraffic>,
     /// Bytes each isochronous IN packet comes short by.
     pub(in crate::tests) iso_short: usize,
+    /// `HFNUM` reads that come out ahead, at most one a microframe and only
+    /// in microframes 0 and 4 of a frame, as the ESP32-P4's core does now
+    /// and then: by three, two past the descriptor the core is at, which
+    /// here (where a microframe's descriptor moves as it starts) is the
+    /// next one. And the microframe of the last.
+    pub(in crate::tests) hfnum_jumps: core::cell::Cell<usize>,
+    jumped_at: core::cell::Cell<u64>,
     /// Halt on this many of the next active isochronous descriptors with
     /// babble, leaving them active, as a core does for a device that sends
     /// past its packet.
@@ -191,6 +198,8 @@ impl Dwc2 {
             iso: BTreeMap::new(),
             iso_short: 0,
             iso_babble: 0,
+            hfnum_jumps: core::cell::Cell::new(0),
+            jumped_at: core::cell::Cell::new(u64::MAX),
             iso_skip: 0,
         }))
     }
@@ -326,6 +335,16 @@ impl Dwc2 {
         } else {
             self.microframes / 8
         };
+        let jumps = self.hfnum_jumps.get();
+        if self.high_speed()
+            && jumps > 0
+            && self.microframes.is_multiple_of(4)
+            && self.jumped_at.get() != self.microframes
+        {
+            self.hfnum_jumps.set(jumps - 1);
+            self.jumped_at.set(self.microframes);
+            return ((count + 3) & 0x3FFF) as u32;
+        }
         (count & 0x3FFF) as u32
     }
 
