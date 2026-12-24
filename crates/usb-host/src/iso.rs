@@ -144,7 +144,7 @@ impl<Q: Copy + Default, const N: usize> Stream<Q, N> {
         if self.inward {
             0
         } else {
-            self.capacity - self.len
+            self.capacity.saturating_sub(self.len)
         }
     }
 

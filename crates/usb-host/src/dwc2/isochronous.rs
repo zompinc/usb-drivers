@@ -19,7 +19,9 @@
 //! surely not yet reading, [`HIGH_LEAD`] microframes or [`FULL_LEAD`]
 //! frames ahead. It then makes that (micro)frame's descriptor active. A
 //! packet still active two (micro)frames after its own went by was missed,
-//! and is put out before the list comes round to it again. Nothing is
+//! and is put out before the list comes round to it again, never while the
+//! controller may be at it. A channel the core halts (on babble, or a bus
+//! error) loses what it had queued and starts again. Nothing is
 //! queued so far ahead that the controller could come to its descriptor a
 //! round early.
 //!
@@ -49,10 +51,10 @@
 //! holds the rest for its reader.
 
 use super::{
-    BASE_AREA_BYTES, CHAR_TRANSACTIONS_MASK, CHAR_TRANSACTIONS_SHIFT, Controller, DESC_ACTIVE,
-    DESC_BUFFER, DESC_STATUS_MASK, DESC_STATUS_SHIFT, DESCRIPTOR, Error, FIRST_ISO_LIST, HFNUM,
-    MAX_PIPES, NTD_SHIFT, PAGE, PID_DATA0, PID_SHIFT, TYPE_ISOCHRONOUS, channel_character,
-    refuse_split,
+    BASE_AREA_BYTES, CH_ALL, CH_HALTED, CHAR_ENABLE, CHAR_TRANSACTIONS_MASK,
+    CHAR_TRANSACTIONS_SHIFT, Controller, DESC_ACTIVE, DESC_BUFFER, DESC_STATUS_MASK,
+    DESC_STATUS_SHIFT, DESCRIPTOR, Error, FIRST_ISO_LIST, HCCHAR, HCINT, HFNUM, MAX_PIPES,
+    NTD_SHIFT, PAGE, PID_DATA0, PID_SHIFT, TYPE_ISOCHRONOUS, channel_character, refuse_split,
 };
 use crate::host::{Endpoint, ISO_BYTES, Target};
 use crate::iso::{Buffers, Held, Schedule, Stream, gone_by};
@@ -156,6 +158,12 @@ pub(super) struct Iso {
     /// (Micro)frames from one packet to the next.
     step: u32,
     schedule: Schedule,
+    /// Its channel's `HCCHAR` and `HCTSIZ`, to start it again.
+    character: u32,
+    size: u32,
+    /// Closed, with a channel that did not halt: its pages go back once it
+    /// does.
+    closing: bool,
     /// The packets queued.
     stream: Stream<Queued, ISO_QUEUED>,
     pool: Buffers<{ ISO_SLOTS / 32 }>,
@@ -171,13 +179,10 @@ impl Iso {
     }
 
     /// Where buffer `slot` is: its page's, and its place in it.
-    fn buffer(&self, slot: usize) -> usize {
-        let page = self
-            .pages
-            .get(slot / self.per_page.max(1))
-            .copied()
-            .map_or(0, usize::from);
-        BASE_AREA_BYTES + page * PAGE + slot % self.per_page.max(1) * self.slot_bytes
+    fn buffer(&self, slot: usize) -> Option<usize> {
+        let per_page = self.per_page.max(1);
+        let page = usize::from(*self.pages.get(..self.page_count)?.get(slot / per_page)?);
+        Some(BASE_AREA_BYTES + page * PAGE + slot % per_page * self.slot_bytes)
     }
 }
 
@@ -261,6 +266,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                 u32::try_from(step).map_err(|_| Error::TooLong)?,
                 COUNTER_BITS,
             ),
+            character: 0,
+            size: 0,
+            closing: false,
             stream: Stream::new(inward, 0),
             pool: Buffers::first(0),
             held: Held::new(),
@@ -320,10 +328,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         state: &mut Iso,
     ) -> Result<(), Error> {
         let channel = iso_channel(iso);
-        for index in 0..state.list {
-            self.memory.write32(iso_list(iso) + index * DESCRIPTOR, 0);
-        }
-        let character = (channel_character(
+        self.clear_list(iso, state);
+        state.character = (channel_character(
             target,
             number,
             state.packet,
@@ -337,7 +343,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         } else {
             0xFF
         };
-        let size = (PID_DATA0 << PID_SHIFT) | (list << NTD_SHIFT) | schedule;
+        state.size = (PID_DATA0 << PID_SHIFT) | (list << NTD_SHIFT) | schedule;
         let every = if state.high {
             (state.step as usize / 8).max(1)
         } else {
@@ -345,11 +351,35 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         };
         self.mark_frames(channel, true, every);
         self.top_up(iso, state);
-        if let Err(error) = self.start_channel(channel, character, size, iso_list(iso)) {
+        if let Err(error) = self.start_channel(channel, state.character, state.size, iso_list(iso))
+        {
             self.mark_frames(channel, false, 1);
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Put out every descriptor of `iso`'s list.
+    fn clear_list(&mut self, iso: usize, state: &Iso) {
+        for index in 0..state.list {
+            self.memory.write32(iso_list(iso) + index * DESCRIPTOR, 0);
+        }
+        self.memory.barrier();
+    }
+
+    /// `iso`'s bookkeeping, if it is open.
+    fn iso_state(&self, iso: usize) -> Option<Iso> {
+        self.isos
+            .get(iso)
+            .copied()
+            .flatten()
+            .filter(|state| !state.closing)
+    }
+
+    fn store_iso(&mut self, iso: usize, state: Option<Iso>) {
+        if let Some(place) = self.isos.get_mut(iso) {
+            *place = state;
+        }
     }
 
     /// The (micro)frame the controller is in.
@@ -391,7 +421,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             // Never so: the queue stays inside a list's round.
             return Err(Error::NoPipe);
         }
-        let address = self.address(state.buffer(slot))?;
+        let address = self.address(state.buffer(slot).ok_or(Error::Memory)?)?;
         let bytes = u32::try_from(length).map_err(|_| Error::TooLong)?;
         self.memory.write32(word + DESC_BUFFER, address);
         // The packet's bytes and its address, before it is active.
@@ -411,14 +441,34 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let Some(mut state) = self.isos.get(iso).copied().flatten() else {
             return;
         };
+        let channel = iso_channel(iso);
+        if state.closing {
+            if self.read_channel(channel, HCCHAR) & CHAR_ENABLE == 0 {
+                self.stuck &= !(1 << channel);
+                self.give_pages(&state);
+                self.store_iso(iso, None);
+            }
+            return;
+        }
+        let halted = self.read_channel(channel, HCINT) & CH_HALTED != 0;
+        // The descriptors, after the halt that may say the last is done.
+        self.memory.barrier();
         let now = self.iso_now();
         let furthest = u32::try_from(state.list).unwrap_or(u32::MAX);
+        let list = furthest.max(1);
         while let Some(packet) = state.stream.oldest() {
             let word = iso_list(iso) + usize::from(packet.at) % state.list * DESCRIPTOR;
             let status = self.memory.read32(word);
             let slot = usize::from(packet.slot);
             if status & DESC_ACTIVE != 0 {
-                if !gone_by(now, u32::from(packet.at), 2, COUNTER_MASK, furthest) {
+                let at = u32::from(packet.at);
+                // Its place in the list, behind the controller's: not the
+                // one it is at, nor the one before or after.
+                let behind = (now.wrapping_sub(at) & COUNTER_MASK) % list;
+                if !halted
+                    && (!gone_by(now, at, 2, COUNTER_MASK, furthest)
+                        || !(2..=list - 2).contains(&behind))
+                {
                     break;
                 }
                 // Missed: it must not move when the list comes round.
@@ -448,10 +498,17 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                 state.stream.miss();
             }
         }
-        self.top_up(iso, &mut state);
-        if let Some(place) = self.isos.get_mut(iso) {
-            *place = Some(state);
+        if halted {
+            // Everything it had queued is lost; it starts again.
+            self.write_channel(channel, HCINT, CH_ALL);
+            self.clear_list(iso, &state);
+            state.schedule = Schedule::new(state.step, COUNTER_BITS);
+            self.top_up(iso, &mut state);
+            let _ = self.start_channel(channel, state.character, state.size, iso_list(iso));
+        } else {
+            self.top_up(iso, &mut state);
         }
+        self.store_iso(iso, Some(state));
     }
 
     /// Queue one interval's packet on isochronous OUT endpoint `iso`:
@@ -460,7 +517,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     /// endpoint.
     pub fn iso_write(&mut self, iso: usize, packet: &[u8]) -> bool {
         self.reap_iso(iso);
-        let Some(mut state) = self.isos.get(iso).copied().flatten() else {
+        let Some(mut state) = self.iso_state(iso) else {
             return false;
         };
         if state.stream.inward
@@ -473,16 +530,17 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let Some(slot) = state.pool.take() else {
             return false;
         };
-        let start = state.buffer(slot);
+        let Some(start) = state.buffer(slot) else {
+            state.pool.give(slot);
+            return false;
+        };
         self.memory.write_bytes(start, packet);
         self.memory.flush(start, packet.len());
         if self.queue_iso(iso, &mut state, slot, packet.len()).is_err() {
             state.pool.give(slot);
             return false;
         }
-        if let Some(place) = self.isos.get_mut(iso) {
-            *place = Some(state);
-        }
+        self.store_iso(iso, Some(state));
         true
     }
 
@@ -490,21 +548,14 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     /// of the last time its queue was looked at.
     #[must_use]
     pub fn iso_room(&self, iso: usize) -> usize {
-        self.isos
-            .get(iso)
-            .copied()
-            .flatten()
-            .map_or(0, |state| state.stream.room())
+        self.iso_state(iso).map_or(0, |state| state.stream.room())
     }
 
     /// Packets queued on isochronous OUT endpoint `iso` and not yet sent,
     /// as of the last time its queue was looked at.
     #[must_use]
     pub fn iso_queued(&self, iso: usize) -> usize {
-        self.isos
-            .get(iso)
-            .copied()
-            .flatten()
+        self.iso_state(iso)
             .map_or(0, |state| state.stream.queued_out())
     }
 
@@ -513,58 +564,52 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     /// `None` if none waits.
     pub fn iso_read(&mut self, iso: usize, bytes: &mut [u8]) -> Option<usize> {
         self.reap_iso(iso);
-        let mut state = self.isos.get(iso).copied().flatten()?;
+        let mut state = self.iso_state(iso)?;
         let (slot, length) = state.held.pop()?;
-        let start = state.buffer(slot);
+        let start = state.buffer(slot)?;
         let length = length.min(bytes.len());
         self.memory.invalidate(start, length);
         self.memory
             .read_bytes(start, crate::head_mut(bytes, length));
         state.pool.give(slot);
         self.top_up(iso, &mut state);
-        if let Some(place) = self.isos.get_mut(iso) {
-            *place = Some(state);
-        }
+        self.store_iso(iso, Some(state));
         Some(length)
     }
 
     /// How many intervals `iso` lost since it was opened.
     #[must_use]
     pub fn iso_missed(&self, iso: usize) -> u32 {
-        self.isos
-            .get(iso)
-            .copied()
-            .flatten()
-            .map_or(0, |state| state.stream.missed())
+        self.iso_state(iso).map_or(0, |state| state.stream.missed())
     }
 
     /// Close `iso`: take its channel out of the frames and halt it, so the
     /// controller can no longer be using its memory, and give its pages
     /// back.
     pub fn close_iso(&mut self, iso: usize) {
-        if self.isos.get(iso).copied().flatten().is_some() {
+        if self.iso_state(iso).is_some() {
             let _ = self.close_iso_channel(iso);
         }
     }
 
     /// Close `iso`: whether its channel halted. Its pages go back to the
-    /// pool only then; one that did not halt may still write them.
+    /// pool only then; one that did not halt may still write them, and
+    /// keeps them, and its place, until [`Controller::service`] finds it
+    /// halted.
     pub(super) fn close_iso_channel(&mut self, iso: usize) -> bool {
-        let Some(state) = self.isos.get(iso).copied().flatten() else {
+        let Some(mut state) = self.iso_state(iso) else {
             return true;
         };
         let channel = iso_channel(iso);
         self.mark_frames(channel, false, 1);
         let halted = self.halt_channel(channel);
-        for index in 0..state.list {
-            self.memory.write32(iso_list(iso) + index * DESCRIPTOR, 0);
-        }
-        self.memory.barrier();
+        self.clear_list(iso, &state);
         if halted {
             self.give_pages(&state);
-        }
-        if let Some(place) = self.isos.get_mut(iso) {
-            *place = None;
+            self.store_iso(iso, None);
+        } else {
+            state.closing = true;
+            self.store_iso(iso, Some(state));
         }
         halted
     }
