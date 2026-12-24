@@ -45,7 +45,7 @@
 //! pages the endpoints share. One takes pages when it opens, for a buffer
 //! for every packet it queues and holds, at most [`ISO_MAX_PAGES`]; and
 //! gives them back when it closes. A buffer is one interval's bytes,
-//! rounded up to a cache line, and never crosses a page: the controller
+//! rounded up to 128 bytes, and never crosses a page: the controller
 //! reaches each by one address, and pages need not be next to each other
 //! where it sees them. An endpoint queues half the buffers it has, and
 //! holds the rest for its reader.
@@ -99,8 +99,10 @@ const COUNTER_BITS: u32 = 14;
 const COUNTER_MASK: u32 = (1 << COUNTER_BITS) - 1;
 /// An isochronous descriptor's bytes: asked for, and once done not moved.
 const DESC_ISO_BYTES_MASK: u32 = 0xFFF;
-/// The cache line a buffer is rounded up to.
-const LINE: usize = 64;
+/// What a buffer is rounded up to: the largest cache line it may sit in
+/// (a 128-byte one, before external memory on some chips), so cleaning or
+/// invalidating one buffer never touches another's.
+const LINE: usize = 128;
 
 const _: () = assert!(
     ISO_SLOTS <= 256,

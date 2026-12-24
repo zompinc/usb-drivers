@@ -627,6 +627,18 @@ impl Dwc2 {
         }
     }
 
+    /// The buffer of channel `n`'s isochronous descriptor at `at`, checked
+    /// to start a 128-byte line: the largest a cache may have.
+    fn iso_buffer(&mut self, n: usize, at: u32) -> u32 {
+        let buffer = self.area.read32(at + 4);
+        if !buffer.is_multiple_of(128) {
+            self.violation(format!(
+                "channel {n}: an isochronous buffer at {buffer:#x}, not on a 128-byte line"
+            ));
+        }
+        buffer
+    }
+
     /// The isochronous descriptors the driver put out since the last
     /// microframe: none the core may be reading then, in the (micro)frame
     /// it was in or the next.
@@ -819,7 +831,7 @@ impl Dwc2 {
             ));
         }
         let asked = (status & 0xFFF) as usize;
-        let buffer = self.area.read32(at + 4);
+        let buffer = self.iso_buffer(n, at);
         let packet = self.packet(n);
         let transactions = ((channel.character >> 20) & 3) as usize;
         let inward = self.inward(n);
