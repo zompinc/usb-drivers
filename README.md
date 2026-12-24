@@ -4,6 +4,7 @@ Bare-metal USB controller drivers in Rust, `no_std`, written as logic over regis
 
 - `dwc3-device` (`crates/dwc3-device`): the Synopsys DWC3 controller in device mode.
 - `usb-function` (`crates/usb-function`): the device side of USB (chapter 9's standard requests, a CDC-ACM serial port, and `Endpoints`, the data side classes use), for any controller.
+- `usb-function-embassy` (`crates/usb-function-embassy`): `usb-function`'s `Endpoints` and `Function` over any controller driver that implements `embassy-usb-driver`'s traits, such as the Synopsys DWC2 driver esp-hal, embassy-stm32 and embassy-rp use; polled, never waiting.
 - `usb-mtp` (`crates/usb-mtp`): the responder side of MTP, so a PC or phone browses, reads, deletes and copies in a device's files, through a `Store` trait and over any controller's `Endpoints`.
 - `usb-audio` (`crates/usb-audio`): a USB Audio Class 2.0 headset function, 48 kHz mono both ways with a feedback endpoint, as a part of a device's configuration, for any controller.
 - `usb-hand-back` (`crates/usb-hand-back`): a vendor interface through which a PC sends a program back to its loader, with the Microsoft OS 2.0 descriptors that bind WinUSB to it on Windows (and MTP's compatible ID beside it), for any controller.

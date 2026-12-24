@@ -1,0 +1,19 @@
+[package]
+name = "usb-function-embassy"
+description = "usb-function's Endpoints and Function over any embassy-usb-driver controller driver, polled, never waiting"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license.workspace = true
+publish = false
+
+[dependencies]
+usb-function = { workspace = true }
+# The controller driver's traits: what esp-hal's, embassy-stm32's and
+# embassy-rp's device drivers implement.
+embassy-usb-driver = "0.3"
+# join_array, to run one pump per endpoint in a single future.
+embassy-futures = "0.1"
+
+[lints]
+workspace = true
