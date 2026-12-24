@@ -58,6 +58,10 @@
 //!   `dwc3-device` gives for one.
 //! - Suspend and resume are not passed on: [`Function`] has nothing for
 //!   them.
+//! - `embassy-usb-synopsys-otg` 0.5 keeps an OUT packet it holds when its
+//!   endpoint is disabled. A packet the host sent while the endpoint's
+//!   buffer here was full, before a `SET_CONFIGURATION` or `SET_INTERFACE`,
+//!   is then read under the new setting. Only a bus reset drops it.
 
 #![no_std]
 
