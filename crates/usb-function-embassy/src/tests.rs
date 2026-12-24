@@ -42,6 +42,13 @@ const BASE: [EndpointInfo; 3] = [
     endpoint(INTERRUPT_IN, TransferKind::Interrupt, 16, 4),
 ];
 
+/// Configuration 1 at full speed.
+const BASE_FULL_SPEED: [EndpointInfo; 3] = [
+    endpoint(BULK_IN, TransferKind::Bulk, 64, 0),
+    endpoint(BULK_OUT, TransferKind::Bulk, 64, 0),
+    endpoint(INTERRUPT_IN, TransferKind::Interrupt, 16, 4),
+];
+
 /// Interface 1's alternate setting 1 adds an isochronous pair.
 const STREAMING: [EndpointInfo; 5] = [
     BASE[0],
@@ -126,6 +133,7 @@ impl Function for TestFunction {
     fn endpoints(&self) -> &[EndpointInfo] {
         match (self.configuration, self.alternate) {
             (0, _) => &[],
+            (_, 0) if self.speed == Some(Speed::Full) => &BASE_FULL_SPEED,
             (_, 0) => &BASE,
             (_, 1) => &STREAMING,
             _ => &STREAMING_SMALL,
@@ -609,11 +617,35 @@ fn a_repeated_configuration_clears_halts_and_restarts_endpoints() {
 }
 
 #[test]
-fn a_failed_out_data_stage_is_stalled() {
+fn an_out_data_stage_longer_than_asked_is_stalled() {
     device(|device| {
-        // The host sends no data stage: the driver reports an error.
+        device.host.borrow_mut().control_out.push_back(vec![1; 10]);
         device.host_does(setup(0x21, 0x20, 0, 0, 3));
         assert_eq!(device.host.borrow().rejected, 1);
+    });
+}
+
+#[test]
+fn an_abandoned_out_data_stage_is_not_stalled() {
+    device(|device| {
+        // The host sends a new SETUP instead of the data stage: the driver
+        // reports the stage disabled, and a stall would hit the new request.
+        device.host_does(setup(0x21, 0x20, 0, 0, 3));
+        assert_eq!(device.host.borrow().rejected, 0);
+    });
+}
+
+#[test]
+fn full_speed_bulk_out_keeps_every_packet_the_driver_joins() {
+    device(|device| {
+        device.host.borrow_mut().full_speed = true;
+        device.host_does(Event::Reset(embassy_usb_driver::Speed::Full));
+        device.host_does(setup(0x00, 9, 1, 0, 0));
+        device.queue_out(BULK_OUT, &[&[1; 64], &[2; 64], &[3; 10]]);
+        device.step();
+        let mut bytes = [0; 256];
+        assert_eq!(device.port.read(BULK_OUT, &mut bytes), Ok(138));
+        assert_eq!(bytes[64..128], [2; 64]);
     });
 }
 

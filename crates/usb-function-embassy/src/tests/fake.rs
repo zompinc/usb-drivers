@@ -11,8 +11,8 @@ use core::task::Poll;
 
 use embassy_usb_driver::{
     Bus, Driver, Endpoint, EndpointAddress, EndpointAllocError, EndpointConfig,
-    EndpointDisabledError, EndpointError, EndpointIn, EndpointInfo, EndpointOut, Event, Speed,
-    Unsupported,
+    EndpointDisabledError, EndpointError, EndpointIn, EndpointInfo, EndpointOut, EndpointType,
+    Event, Speed, Unsupported,
 };
 
 /// What the host sees and does.
@@ -30,10 +30,13 @@ pub(crate) struct Host {
     pub(crate) rejected: usize,
     pub(crate) address: Option<u8>,
     pub(crate) enabled: BTreeSet<u8>,
-    /// How many times each endpoint was enabled, and disabled. A disable
-    /// aborts the transfer under way, as the DWC2 driver's does.
+    /// How many times each endpoint was enabled. As in the DWC2 driver, a
+    /// transfer fails only when it is polled while its endpoint is
+    /// disabled: one disabled and enabled again in between goes on.
     pub(crate) enables: BTreeMap<u8, usize>,
-    pub(crate) disables: BTreeMap<u8, usize>,
+    /// The bus is at full speed: the driver's packets are at most 64 bytes
+    /// (1023 isochronous).
+    pub(crate) full_speed: bool,
     pub(crate) stalled: BTreeSet<u8>,
     /// IN transfers by endpoint address: the bytes, and the ZLP flag.
     pub(crate) sent: BTreeMap<u8, Vec<(Vec<u8>, bool)>>,
@@ -142,9 +145,11 @@ impl Bus for FakeBus {
             .control_out
             .pop_front()
             .ok_or(EndpointError::Disabled)?;
-        let length = data.len().min(buf.len());
-        buf[..length].copy_from_slice(&data[..length]);
-        Ok(length)
+        if data.len() > buf.len() {
+            return Err(EndpointError::BufferOverflow);
+        }
+        buf[..data.len()].copy_from_slice(&data);
+        Ok(data.len())
     }
 
     async fn control_data_in(
@@ -181,7 +186,6 @@ impl Bus for FakeBus {
             *host.enables.entry(address).or_default() += 1;
         } else {
             let _was = host.enabled.remove(&address);
-            *host.disables.entry(address).or_default() += 1;
         }
     }
 
@@ -211,15 +215,6 @@ impl Bus for FakeBus {
 impl FakeEndpoint {
     fn address(&self) -> u8 {
         u8::from(self.info.addr)
-    }
-
-    fn disables(&self) -> usize {
-        self.host
-            .borrow()
-            .disables
-            .get(&self.address())
-            .copied()
-            .unwrap_or(0)
     }
 
     fn is_enabled_now(&self) -> bool {
@@ -265,11 +260,9 @@ impl Endpoint for FakeEndpoint {
 impl EndpointIn for FakeEndpoint {
     async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
         let address = self.address();
-        let disables = self.disables();
         poll_fn(|_| {
             let mut host = self.host.borrow_mut();
-            let aborted = host.disables.get(&address).copied().unwrap_or(0) != disables;
-            if !host.enabled.contains(&address) || aborted {
+            if !host.enabled.contains(&address) {
                 return Poll::Ready(Err(EndpointError::Disabled));
             }
             if host.hold_in {
@@ -286,26 +279,48 @@ impl EndpointIn for FakeEndpoint {
 }
 
 impl EndpointOut for FakeEndpoint {
+    /// As the DWC2 driver does: whole packets go on into `buf` until a short
+    /// one or `buf` is full, and a packet too long for what is left of
+    /// `buf` stays where it is (an error if it is the first).
     async fn read_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         let address = self.address();
+        let isochronous = self.info.ep_type == EndpointType::Isochronous;
         poll_fn(|_| {
             let mut host = self.host.borrow_mut();
             if !host.enabled.contains(&address) {
                 return Poll::Ready(Err(EndpointError::Disabled));
             }
+            let limit = if isochronous { 1023 } else { 64 };
+            let packet_size = if host.full_speed {
+                usize::from(self.info.max_packet_size.min(limit))
+            } else {
+                usize::from(self.info.max_packet_size)
+            };
             let Some(queue) = host.packets.get_mut(&address) else {
                 return Poll::Pending;
             };
-            // As the DWC2 driver does, a packet too long for `buf` stays
-            // where it is.
-            if queue.front().is_some_and(|packet| packet.len() > buf.len()) {
-                return Poll::Ready(Err(EndpointError::BufferOverflow));
+            let mut length = 0;
+            while let Some(packet) = queue.front() {
+                if packet.len() > buf.len() - length {
+                    if length == 0 {
+                        return Poll::Ready(Err(EndpointError::BufferOverflow));
+                    }
+                    break;
+                }
+                let Some(packet) = queue.pop_front() else {
+                    break;
+                };
+                buf[length..length + packet.len()].copy_from_slice(&packet);
+                length += packet.len();
+                if isochronous || packet.len() < packet_size || buf.len() - length < packet_size {
+                    return Poll::Ready(Ok(length));
+                }
             }
-            let Some(packet) = queue.pop_front() else {
-                return Poll::Pending;
-            };
-            buf[..packet.len()].copy_from_slice(&packet);
-            Poll::Ready(Ok(packet.len()))
+            if length == 0 {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(length))
+            }
         })
         .await
     }
