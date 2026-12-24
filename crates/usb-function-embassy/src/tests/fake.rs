@@ -30,8 +30,10 @@ pub(crate) struct Host {
     pub(crate) rejected: usize,
     pub(crate) address: Option<u8>,
     pub(crate) enabled: BTreeSet<u8>,
-    /// How many times each endpoint was enabled.
+    /// How many times each endpoint was enabled, and disabled. A disable
+    /// aborts the transfer under way, as the DWC2 driver's does.
     pub(crate) enables: BTreeMap<u8, usize>,
+    pub(crate) disables: BTreeMap<u8, usize>,
     pub(crate) stalled: BTreeSet<u8>,
     /// IN transfers by endpoint address: the bytes, and the ZLP flag.
     pub(crate) sent: BTreeMap<u8, Vec<(Vec<u8>, bool)>>,
@@ -179,6 +181,7 @@ impl Bus for FakeBus {
             *host.enables.entry(address).or_default() += 1;
         } else {
             let _was = host.enabled.remove(&address);
+            *host.disables.entry(address).or_default() += 1;
         }
     }
 
@@ -208,6 +211,15 @@ impl Bus for FakeBus {
 impl FakeEndpoint {
     fn address(&self) -> u8 {
         u8::from(self.info.addr)
+    }
+
+    fn disables(&self) -> usize {
+        self.host
+            .borrow()
+            .disables
+            .get(&self.address())
+            .copied()
+            .unwrap_or(0)
     }
 
     fn is_enabled_now(&self) -> bool {
@@ -253,9 +265,11 @@ impl Endpoint for FakeEndpoint {
 impl EndpointIn for FakeEndpoint {
     async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointError> {
         let address = self.address();
+        let disables = self.disables();
         poll_fn(|_| {
             let mut host = self.host.borrow_mut();
-            if !host.enabled.contains(&address) {
+            let aborted = host.disables.get(&address).copied().unwrap_or(0) != disables;
+            if !host.enabled.contains(&address) || aborted {
                 return Poll::Ready(Err(EndpointError::Disabled));
             }
             if host.hold_in {

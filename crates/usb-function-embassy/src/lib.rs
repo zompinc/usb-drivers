@@ -129,6 +129,12 @@ impl<const N: usize, const B: usize> State<N, B> {
             .is_some_and(|slot| slot.borrow().allocated)
     }
 
+    /// Whether the controller has the endpoint with `address` enabled.
+    fn is_active(&self, address: u8) -> bool {
+        self.slot(address)
+            .is_some_and(|slot| slot.borrow().active().is_some())
+    }
+
     /// Mark what the function's current configuration enables, for [`run`]
     /// to enable in the controller.
     fn want(&self, endpoints: &[EndpointInfo]) {

@@ -140,23 +140,28 @@ impl<const B: usize> Slot<B> {
 
     /// How many bytes to receive the next OUT packet into, once there is
     /// room for it: a bulk endpoint waits for its reader (the host's next
-    /// packet is refused with NAK meanwhile); an isochronous one never waits, and a
-    /// packet with no room is dropped.
+    /// packet is refused with NAK meanwhile); an isochronous one never
+    /// waits, and a packet with no room is dropped.
+    ///
+    /// The size is the one the driver allocated the endpoint with, not the
+    /// setting's: a host can send a packet too long for the setting, and
+    /// the driver would fail on it again and again in a smaller buffer.
     pub(crate) fn room(&self) -> Option<usize> {
         let info = self.active.filter(|info| !info.is_in())?;
-        let size = usize::from(info.max_packet);
+        let size = usize::from(self.info.max_packet.max(info.max_packet));
         (info.kind == TransferKind::Isochronous || self.ring.free() >= size).then_some(size)
     }
 
-    pub(crate) fn received(&mut self, bytes: &[u8]) {
-        match self.active.map(|info| info.kind) {
-            Some(TransferKind::Isochronous) => {
-                let _dropped_when_full = self.ring.push_packet(bytes);
-            }
-            Some(TransferKind::Bulk | TransferKind::Interrupt) => {
-                let _all_fit_as_room_said = self.ring.push(bytes);
-            }
-            None => {}
+    /// Keep a received packet, cut to the setting's packet size: whether
+    /// any of it was kept.
+    pub(crate) fn received(&mut self, bytes: &[u8]) -> bool {
+        let Some(info) = self.active else {
+            return false;
+        };
+        let (bytes, _) = bytes.split_at(bytes.len().min(usize::from(info.max_packet)));
+        match info.kind {
+            TransferKind::Isochronous => self.ring.push_packet(bytes) && !bytes.is_empty(),
+            TransferKind::Bulk | TransferKind::Interrupt => self.ring.push(bytes) > 0,
         }
     }
 }

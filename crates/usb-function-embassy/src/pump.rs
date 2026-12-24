@@ -92,12 +92,13 @@ async fn control<BUS: Bus, const N: usize, const B: usize>(
     // A data stage's bytes, while the driver moves them.
     let mut bytes = [0; CONTROL_BYTES];
     loop {
-        match bus.poll().await {
+        let event = bus.poll().await;
+        match event {
             Event::Reset(at) => {
                 for slot in &state.slots {
                     slot.borrow_mut().wanted = None;
                 }
-                reconcile(&mut bus, state).await;
+                reconcile(&mut bus, state, false).await;
                 ask(state, Request::Reset(speed(at))).await;
             }
             Event::Setup(raw) => {
@@ -109,6 +110,11 @@ async fn control<BUS: Bus, const N: usize, const B: usize>(
             Event::PowerRemoved => bus.disable().await,
             // Suspend and resume: the function has nothing for them.
             _ => {}
+        }
+        // A driver can report these again at once; the next waits for the
+        // next poll.
+        if !matches!(event, Event::Setup(_) | Event::Reset(_)) {
+            yield_now().await;
         }
     }
 }
@@ -166,7 +172,9 @@ async fn carry_out<BUS: Bus, const N: usize, const B: usize>(
         Answer::Out(length) => {
             let data = bytes.get_mut(..length).unwrap_or_default();
             let Ok(received) = bus.control_data_out(data).await else {
-                return;
+                // Too long, or abandoned for a new request: a stall ends
+                // the first and is overtaken by the second.
+                return bus.control_reject().await;
             };
             let data = data.get(..received).unwrap_or_default();
             if let Some(to) = state.control.borrow_mut().bytes.get_mut(..data.len()) {
@@ -191,8 +199,14 @@ async fn apply<BUS: Bus, const N: usize, const B: usize>(
 ) {
     match effect {
         Effect::Address(address) => return bus.control_accept_set_address(address).await,
-        Effect::Configure(_) | Effect::Interface { .. } => reconcile(bus, state).await,
+        Effect::Configure(_) => reconcile(bus, state, true).await,
+        Effect::Interface { .. } => reconcile(bus, state, false).await,
+        // Only an endpoint the controller has enabled: the address is the
+        // host's, and the driver asserts on one it does not have.
         Effect::Halt { endpoint, halted } => {
+            if !state.is_active(endpoint) {
+                return bus.control_reject().await;
+            }
             bus.endpoint_set_stalled(EndpointAddress::from(endpoint), halted)
                 .await;
         }
@@ -202,16 +216,29 @@ async fn apply<BUS: Bus, const N: usize, const B: usize>(
 }
 
 /// Enable in the controller what the function wants enabled, and disable
-/// the rest.
-async fn reconcile<BUS: Bus, const N: usize, const B: usize>(bus: &mut BUS, state: &State<N, B>) {
+/// the rest. An endpoint that stays enabled is restarted (disabled, its
+/// halt cleared, enabled again: a transfer under way is dropped and the
+/// data toggle goes back to DATA0) when its setting changed, and for a new
+/// configuration, `restart`, as USB 2.0 §9.1.1.5 has it.
+async fn reconcile<BUS: Bus, const N: usize, const B: usize>(
+    bus: &mut BUS,
+    state: &State<N, B>,
+    restart: bool,
+) {
     for slot in &state.slots {
         let (address, wanted, active) = {
             let slot = slot.borrow();
             (slot.info.address, slot.wanted, slot.active())
         };
-        if wanted.is_some() != active.is_some() {
-            bus.endpoint_set_enabled(EndpointAddress::from(address), wanted.is_some())
-                .await;
+        let address = EndpointAddress::from(address);
+        let kept = wanted.is_some() && active.is_some();
+        if kept && (restart || wanted != active) {
+            bus.endpoint_set_enabled(address, false).await;
+            slot.borrow_mut().set_active(None);
+            bus.endpoint_set_stalled(address, false).await;
+            bus.endpoint_set_enabled(address, true).await;
+        } else if wanted.is_some() != active.is_some() {
+            bus.endpoint_set_enabled(address, wanted.is_some()).await;
         }
         slot.borrow_mut().set_active(wanted);
     }
@@ -274,9 +301,16 @@ async fn receive_through<E: EndpointOut, const B: usize>(
         let size = poll_fn(|_| slot.borrow().room().map_or(Poll::Pending, Poll::Ready)).await;
         let buffer = bytes.get_mut(..size.min(B)).unwrap_or_default();
         match endpoint.read_transfer(buffer).await {
-            Ok(length) => slot
-                .borrow_mut()
-                .received(buffer.get(..length).unwrap_or_default()),
+            Ok(length) => {
+                let kept = slot
+                    .borrow_mut()
+                    .received(buffer.get(..length).unwrap_or_default());
+                // Empty or dropped packets can come as fast as the host
+                // sends them: one each poll.
+                if !kept {
+                    yield_now().await;
+                }
+            }
             // Disabled, or a packet larger than the endpoint's: try again
             // on the next poll rather than spin in this one.
             Err(_) => yield_now().await,
