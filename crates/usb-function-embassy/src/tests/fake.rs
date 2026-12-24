@@ -299,29 +299,41 @@ impl EndpointOut for FakeEndpoint {
             let Some(queue) = host.packets.get_mut(&address) else {
                 return Poll::Pending;
             };
-            let mut length = 0;
-            while let Some(packet) = queue.front() {
-                if packet.len() > buf.len() - length {
-                    if length == 0 {
-                        return Poll::Ready(Err(EndpointError::BufferOverflow));
-                    }
-                    break;
-                }
-                let Some(packet) = queue.pop_front() else {
-                    break;
-                };
-                buf[length..length + packet.len()].copy_from_slice(&packet);
-                length += packet.len();
-                if isochronous || packet.len() < packet_size || buf.len() - length < packet_size {
-                    return Poll::Ready(Ok(length));
-                }
-            }
-            if length == 0 {
-                Poll::Pending
-            } else {
-                Poll::Ready(Ok(length))
-            }
+            join(queue, buf, packet_size, isochronous)
         })
         .await
+    }
+}
+
+/// Take packets from `queue` into `buf` as the DWC2 driver joins them.
+fn join(
+    queue: &mut VecDeque<Vec<u8>>,
+    buf: &mut [u8],
+    packet_size: usize,
+    isochronous: bool,
+) -> Poll<Result<usize, EndpointError>> {
+    let mut length = 0;
+    let mut took = false;
+    while let Some(packet) = queue.front() {
+        if packet.len() > buf.len() - length {
+            if length == 0 {
+                return Poll::Ready(Err(EndpointError::BufferOverflow));
+            }
+            break;
+        }
+        let Some(packet) = queue.pop_front() else {
+            break;
+        };
+        buf[length..length + packet.len()].copy_from_slice(&packet);
+        length += packet.len();
+        took = true;
+        if isochronous || packet.len() < packet_size || buf.len() - length < packet_size {
+            break;
+        }
+    }
+    if took {
+        Poll::Ready(Ok(length))
+    } else {
+        Poll::Pending
     }
 }
