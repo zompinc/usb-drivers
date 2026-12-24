@@ -94,6 +94,8 @@ const FULL_LEAD: usize = 2;
 /// ahead as a list's round.
 const HIGH_MAX_INTERVAL: u8 = 8;
 const FULL_MAX_INTERVAL: u8 = 6;
+/// `HFNUM` reads after the first, at most, waiting for two that agree.
+const HFNUM_READS: usize = 4;
 /// The bits of `HFNUM`'s (micro)frame number.
 const COUNTER_BITS: u32 = 14;
 const COUNTER_MASK: u32 = (1 << COUNTER_BITS) - 1;
@@ -384,9 +386,20 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         }
     }
 
-    /// The (micro)frame the controller is in.
+    /// The (micro)frame the controller is in: `HFNUM` read until two reads
+    /// agree, as on the ESP32-P4 one now and then comes out two microframes
+    /// ahead, and a packet would be taken for missed while its descriptor
+    /// is still due.
     fn iso_now(&self) -> u32 {
-        self.read(HFNUM) & COUNTER_MASK
+        let mut last = self.read(HFNUM) & COUNTER_MASK;
+        for _ in 0..HFNUM_READS {
+            let now = self.read(HFNUM) & COUNTER_MASK;
+            if now == last {
+                break;
+            }
+            last = now;
+        }
+        last
     }
 
     /// Queue IN requests on `iso` until its capacity is, or no buffer is
