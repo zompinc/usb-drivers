@@ -30,6 +30,8 @@ pub(crate) struct Host {
     pub(crate) rejected: usize,
     pub(crate) address: Option<u8>,
     pub(crate) enabled: BTreeSet<u8>,
+    /// How many times each endpoint was enabled.
+    pub(crate) enables: BTreeMap<u8, usize>,
     pub(crate) stalled: BTreeSet<u8>,
     /// IN transfers by endpoint address: the bytes, and the ZLP flag.
     pub(crate) sent: BTreeMap<u8, Vec<(Vec<u8>, bool)>>,
@@ -174,6 +176,7 @@ impl Bus for FakeBus {
         let address = u8::from(ep_addr);
         if enabled {
             let _new = host.enabled.insert(address);
+            *host.enables.entry(address).or_default() += 1;
         } else {
             let _was = host.enabled.remove(&address);
         }
@@ -276,12 +279,17 @@ impl EndpointOut for FakeEndpoint {
             if !host.enabled.contains(&address) {
                 return Poll::Ready(Err(EndpointError::Disabled));
             }
-            let Some(packet) = host.packets.get_mut(&address).and_then(VecDeque::pop_front) else {
+            let Some(queue) = host.packets.get_mut(&address) else {
                 return Poll::Pending;
             };
-            if packet.len() > buf.len() {
+            // As the DWC2 driver does, a packet too long for `buf` stays
+            // where it is.
+            if queue.front().is_some_and(|packet| packet.len() > buf.len()) {
                 return Poll::Ready(Err(EndpointError::BufferOverflow));
             }
+            let Some(packet) = queue.pop_front() else {
+                return Poll::Pending;
+            };
             buf[..packet.len()].copy_from_slice(&packet);
             Poll::Ready(Ok(packet.len()))
         })

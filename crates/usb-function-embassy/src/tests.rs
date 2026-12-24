@@ -51,6 +51,15 @@ const STREAMING: [EndpointInfo; 5] = [
     endpoint(ISO_OUT, TransferKind::Isochronous, 16, 1),
 ];
 
+/// Alternate setting 2: the same isochronous addresses, smaller packets.
+const STREAMING_SMALL: [EndpointInfo; 5] = [
+    BASE[0],
+    BASE[1],
+    BASE[2],
+    endpoint(ISO_IN, TransferKind::Isochronous, 8, 1),
+    endpoint(ISO_OUT, TransferKind::Isochronous, 8, 1),
+];
+
 const BUFFER: usize = 2048;
 
 type Pump<'a> = dyn Future<Output = Infallible> + 'a;
@@ -118,7 +127,8 @@ impl Function for TestFunction {
         match (self.configuration, self.alternate) {
             (0, _) => &[],
             (_, 0) => &BASE,
-            _ => &STREAMING,
+            (_, 1) => &STREAMING,
+            _ => &STREAMING_SMALL,
         }
     }
 }
@@ -191,6 +201,15 @@ impl Device<'_> {
         for packet in packets {
             queue.push_back(packet.to_vec());
         }
+    }
+
+    fn enables(&self, address: u8) -> usize {
+        self.host
+            .borrow()
+            .enables
+            .get(&address)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn out_waiting(&self, address: u8) -> usize {
@@ -519,5 +538,92 @@ fn isochronous_packets_keep_their_boundaries_and_a_long_one_is_cut() {
         assert_eq!(device.port.iso_read(ISO_OUT, &mut bytes), Ok(Some(0)));
         assert_eq!(device.port.iso_read(ISO_OUT, &mut bytes), Ok(Some(8)));
         assert_eq!(device.port.iso_read(ISO_OUT, &mut bytes), Ok(None));
+    });
+}
+
+// -- A hostile host ----------------------------------------------------------
+
+#[test]
+fn a_halt_of_an_endpoint_the_driver_did_not_give_out_is_stalled() {
+    with_device(4, |device| {
+        device.stream();
+        device.host_does(setup(0x02, 3, 0, u16::from(ISO_OUT), 0));
+        device.host_does(setup(0x02, 3, 0, 0x8F, 0));
+        let host = device.host.borrow();
+        assert!(
+            host.stalled.is_empty(),
+            "nothing halted: {:?}",
+            host.stalled
+        );
+        assert_eq!(host.rejected, 2, "both requests stalled");
+    });
+}
+
+#[test]
+fn a_packet_larger_than_the_setting_s_does_not_stop_the_endpoint() {
+    device(|device| {
+        device.stream();
+        device.host_does(setup(0x01, 11, 2, 1, 0));
+        device.queue_out(ISO_OUT, &[&[1; 16], &[2; 8]]);
+        device.step();
+        assert_eq!(device.out_waiting(ISO_OUT), 0, "both received");
+        let mut bytes = [0; 16];
+        assert_eq!(
+            device.port.iso_read(ISO_OUT, &mut bytes),
+            Ok(Some(8)),
+            "cut"
+        );
+        assert_eq!(device.port.iso_read(ISO_OUT, &mut bytes), Ok(Some(8)));
+    });
+}
+
+#[test]
+fn another_setting_of_the_same_endpoint_restarts_it() {
+    device(|device| {
+        device.stream();
+        assert_eq!(device.enables(ISO_IN), 1);
+        device.host.borrow_mut().hold_in = true;
+        assert_eq!(device.port.iso_write(ISO_IN, &[1; 16]), Ok(true));
+        device.step();
+        device.host_does(setup(0x01, 11, 2, 1, 0));
+        assert_eq!(device.enables(ISO_IN), 2, "disabled and enabled again");
+        device.host.borrow_mut().hold_in = false;
+        device.step();
+        assert!(
+            device.sent(ISO_IN).is_empty(),
+            "the old setting's packet is gone"
+        );
+    });
+}
+
+#[test]
+fn a_repeated_configuration_clears_halts_and_restarts_endpoints() {
+    device(|device| {
+        device.configure();
+        device.host_does(setup(0x02, 3, 0, u16::from(BULK_IN), 0));
+        assert!(device.host.borrow().stalled.contains(&BULK_IN), "halted");
+        device.host_does(setup(0x00, 9, 1, 0, 0));
+        assert!(!device.host.borrow().stalled.contains(&BULK_IN), "cleared");
+        assert_eq!(device.enables(BULK_IN), 2, "restarted");
+    });
+}
+
+#[test]
+fn a_failed_out_data_stage_is_stalled() {
+    device(|device| {
+        // The host sends no data stage: the driver reports an error.
+        device.host_does(setup(0x21, 0x20, 0, 0, 3));
+        assert_eq!(device.host.borrow().rejected, 1);
+    });
+}
+
+#[test]
+fn empty_packets_one_after_another_do_not_hold_one_poll() {
+    device(|device| {
+        device.configure();
+        let empty: Vec<&[u8]> = vec![&[]; 100];
+        device.queue_out(BULK_OUT, &empty);
+        device.port.poll(device.pump.as_mut(), &mut device.function);
+        assert!(device.out_waiting(BULK_OUT) > 90, "a few per poll at most");
     });
 }
