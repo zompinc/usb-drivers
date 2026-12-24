@@ -552,9 +552,11 @@ fn isochronous_packets_keep_their_boundaries_and_a_long_one_is_cut() {
 // -- A hostile host ----------------------------------------------------------
 
 #[test]
-fn a_halt_of_an_endpoint_the_driver_did_not_give_out_is_stalled() {
+fn a_halt_of_an_endpoint_the_driver_did_not_give_out_leaves_the_driver_alone() {
     with_device(4, |device| {
         device.stream();
+        // The function acknowledges both; the driver has neither endpoint,
+        // and would assert on the second's index.
         device.host_does(setup(0x02, 3, 0, u16::from(ISO_OUT), 0));
         device.host_does(setup(0x02, 3, 0, 0x8F, 0));
         let host = device.host.borrow();
@@ -563,7 +565,7 @@ fn a_halt_of_an_endpoint_the_driver_did_not_give_out_is_stalled() {
             "nothing halted: {:?}",
             host.stalled
         );
-        assert_eq!(host.rejected, 2, "both requests stalled");
+        assert_eq!(host.rejected, 0, "the function's answer stands");
     });
 }
 

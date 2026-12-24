@@ -51,6 +51,11 @@
 //! must be at least the largest packet. A bulk OUT endpoint receives the
 //! host's next packet only once its buffer has room for it.
 //!
+//! The future [`run`] returns holds a further `B`-byte copy buffer for
+//! each endpoint's transfers, and for each endpoint its pump's other
+//! direction reserves one too: about `3 * N * B` bytes in all with
+//! [`State`]'s.
+//!
 //! # What is not here
 //!
 //! - The driver reports no isochronous interval that went by without a

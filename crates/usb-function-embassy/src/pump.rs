@@ -62,6 +62,8 @@ fn config(info: &EndpointInfo) -> EndpointConfig {
         TransferKind::Interrupt => EndpointType::Interrupt,
         TransferKind::Isochronous => EndpointType::Isochronous,
     };
+    // The DWC2 driver ignores the interval, so reading `bInterval` as at
+    // high speed is harmless at full speed too.
     let interval =
         EndpointInterval::from_b_interval(embassy_usb_driver::Speed::High, kind, info.interval);
     let mut config = EndpointConfig::new(
@@ -205,14 +207,15 @@ async fn apply<BUS: Bus, const N: usize, const B: usize>(
         Effect::Address(address) => return bus.control_accept_set_address(address).await,
         Effect::Configure(_) => reconcile(bus, state, true).await,
         Effect::Interface { .. } => reconcile(bus, state, false).await,
-        // Only an endpoint the controller has enabled: the address is the
-        // host's, and the driver asserts on one it does not have.
+        // The function has recorded the halt, so the request succeeds; the
+        // controller is told only for an endpoint it has enabled: the
+        // address is the host's, and the driver asserts on one it does not
+        // have. One enabled later starts unhalted.
         Effect::Halt { endpoint, halted } => {
-            if !state.is_active(endpoint) {
-                return bus.control_reject().await;
+            if state.is_active(endpoint) {
+                bus.endpoint_set_stalled(EndpointAddress::from(endpoint), halted)
+                    .await;
             }
-            bus.endpoint_set_stalled(EndpointAddress::from(endpoint), halted)
-                .await;
         }
         Effect::None => {}
     }
