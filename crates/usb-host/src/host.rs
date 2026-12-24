@@ -121,7 +121,7 @@ pub struct Place {
     pub translator: Option<(u8, u8)>,
 }
 
-#[cfg(any(feature = "ehci", feature = "ohci"))]
+#[cfg(any(feature = "ehci", feature = "ohci", feature = "dwc2"))]
 impl Place {
     /// The device here in its default state, for a controller that leaves
     /// addressing to software ([`set_address`]): at address zero, with the
@@ -146,7 +146,7 @@ pub(crate) const ADDRESS_RECOVERY: u64 = 10 * MILLISECOND;
 /// [`Host::assign`] for a controller that leaves addressing to software:
 /// `SET_ADDRESS`, the rest the device is owed after it, and `target`
 /// saying where it answers from now on.
-#[cfg(any(feature = "ehci", feature = "ohci"))]
+#[cfg(any(feature = "ehci", feature = "ohci", feature = "dwc2"))]
 pub(crate) fn set_address<H: Host>(
     hc: &mut H,
     target: &mut Target,

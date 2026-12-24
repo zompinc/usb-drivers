@@ -27,10 +27,12 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
-use super::{Device, Fence, Model};
+use super::area::{Area, Transfer, Walked};
+pub(in crate::tests) use super::area::{Memory, Regs, Time};
+use super::{Device, Model};
+use crate::MILLISECOND;
 use crate::ohci::AREA_BYTES;
 use crate::usb::Speed;
-use crate::{Clock, Dma, MILLISECOND, Registers};
 
 const PAGES: usize = AREA_BYTES / 4096;
 /// Root ports.
@@ -74,23 +76,12 @@ struct Port {
     reset_until: Option<u64>,
 }
 
-/// The direction and length of the control transfer under way, from its
-/// SETUP.
-#[derive(Clone, Copy, Debug)]
-struct Transfer {
-    inward: bool,
-    length: usize,
-    /// Its data stage has run.
-    data_done: bool,
-}
-
 /// The controller and its bus.
 #[derive(Debug)]
 pub(in crate::tests) struct Ohci {
     /// The devices, and the requests they answer.
     pub(in crate::tests) world: Model,
-    pub(in crate::tests) memory: Vec<u8>,
-    pages: Vec<u32>,
+    pub(in crate::tests) area: Area,
     control: u32,
     control_filled: bool,
     status: u32,
@@ -106,8 +97,6 @@ pub(in crate::tests) struct Ohci {
     done_head: u32,
     transfer: Option<Transfer>,
     pub(in crate::tests) violations: Vec<String>,
-    /// Whether the driver orders its reads after a completion.
-    fence: Fence,
     /// Firmware owns the controller until asked.
     pub(in crate::tests) firmware_owned: bool,
     /// Run no list: a controller that has stopped.
@@ -131,15 +120,10 @@ impl Ohci {
         let world = Rc::try_unwrap(Model::new())
             .expect("the only reference")
             .into_inner();
-        // Scattered and out of order; eleven shares no factor with the
-        // page count, so no two pages land on one address.
-        let pages = (0..PAGES as u32)
-            .map(|page| 0x4000_0000 + ((page * 11 + 3) % PAGES as u32) * 0x1000)
-            .collect();
+        let pages = Area::scattered(0x4000_0000, PAGES, 11, 3);
         Rc::new(RefCell::new(Ohci {
             world,
-            memory: vec![0xA5; AREA_BYTES],
-            pages,
+            area: Area::new(AREA_BYTES, pages, AREA_BYTES),
             control: SUSPEND,
             control_filled: false,
             status: 0,
@@ -153,7 +137,6 @@ impl Ohci {
             done_head: 0,
             transfer: None,
             violations: Vec::new(),
-            fence: Fence::new(AREA_BYTES),
             firmware_owned: false,
             mute: false,
             iso: BTreeMap::new(),
@@ -358,12 +341,13 @@ impl Ohci {
 
     fn run_frame(&mut self) {
         self.frame += 1;
-        self.write16(self.hcca + 0x80, (self.frame & 0xFFFF) as u16);
+        self.area
+            .write16(self.hcca + 0x80, (self.frame & 0xFFFF) as u16);
         if self.mute {
             return;
         }
         if self.control & PERIODIC != 0 {
-            let entry = self.read32(self.hcca + ((self.frame % 32) as u32) * 4);
+            let entry = self.area.read32(self.hcca + ((self.frame % 32) as u32) * 4);
             self.run_periodic(entry);
         }
         if self.control & CONTROL != 0 && self.control_filled {
@@ -373,11 +357,11 @@ impl Ohci {
                 if self.run_control_ed(ed) {
                     self.control_filled = true;
                 }
-                ed = self.read32(ed + 12);
+                ed = self.area.read32(ed + 12);
             }
         }
         if self.done_head != 0 && self.status & 2 == 0 {
-            self.write32(self.hcca + 0x84, self.done_head);
+            self.area.write32(self.hcca + 0x84, self.done_head);
             self.done_head = 0;
             self.status |= 2;
         }
@@ -390,7 +374,7 @@ impl Ohci {
             if ed == 0 {
                 return;
             }
-            let control = self.read32(ed);
+            let control = self.area.read32(ed);
             let iso = control & (1 << 15) != 0;
             if seen_iso && !iso {
                 self.violation(format!("an interrupt ED {ed:#x} after an isochronous one"));
@@ -402,7 +386,7 @@ impl Ohci {
             } else if !skipped && !iso {
                 self.run_interrupt_ed(ed);
             }
-            ed = self.read32(ed + 12);
+            ed = self.area.read32(ed + 12);
         }
         self.violation("a periodic list that does not end".into());
     }
@@ -414,7 +398,7 @@ impl Ohci {
     /// The device at the ED's address, on an enabled root port; a speed
     /// the ED does not say is a violation.
     fn device_of(&mut self, ed: u32) -> Option<usize> {
-        let control = self.read32(ed);
+        let control = self.area.read32(ed);
         let address = (control & 0x7F) as u8;
         let device = self
             .ports
@@ -432,8 +416,8 @@ impl Ohci {
     /// The head TD of an ED, if it has one to run: its address. A TD run
     /// for another ED before is a violation: two queues share it.
     fn head_td(&mut self, ed: u32) -> Option<u32> {
-        let head = self.read32(ed + 8);
-        let tail = self.read32(ed + 4) & !0xF;
+        let head = self.area.read32(ed + 8);
+        let tail = self.area.read32(ed + 4) & !0xF;
         let td = (head & 1 == 0 && head & !0xF != tail).then_some(head & !0xF)?;
         if let Some(owner) = self.owners.insert(td, ed)
             && owner != ed
@@ -449,20 +433,21 @@ impl Ohci {
     /// moved: its head moved on, halted on an error, and the TD into the
     /// done queue.
     fn retire(&mut self, ed: u32, td: u32, code: u32, left: usize) {
-        let control = self.read32(td);
-        self.write32(td, (control & 0x0FFF_FFFF) | (code << 28));
-        let current = self.read32(td + 4);
+        let control = self.area.read32(td);
+        self.area
+            .write32(td, (control & 0x0FFF_FFFF) | (code << 28));
+        let current = self.area.read32(td + 4);
         if current != 0 {
-            let end = self.read32(td + 12);
+            let end = self.area.read32(td + 12);
             let moved = (end.wrapping_sub(current) as usize + 1).saturating_sub(left);
             let next = if left == 0 { 0 } else { current + moved as u32 };
-            self.write32(td + 4, next);
+            self.area.write32(td + 4, next);
         }
-        let next = self.read32(td + 8);
-        let head = self.read32(ed + 8);
+        let next = self.area.read32(td + 8);
+        let head = self.area.read32(ed + 8);
         let halted = u32::from(code != 0 && code != 0xF);
-        self.write32(ed + 8, next | (head & 2) | halted);
-        self.write32(td + 8, self.done_head);
+        self.area.write32(ed + 8, next | (head & 2) | halted);
+        self.area.write32(td + 8, self.done_head);
         self.done_head = td;
         self.finish(&[td, ed + 8]);
     }
@@ -471,23 +456,22 @@ impl Ohci {
     /// in the order it writes them: the ED's head, which says so, last.
     fn finish(&mut self, addresses: &[u32]) {
         for &address in addresses {
-            let at = self.offset(address);
-            self.fence.finish(at);
+            self.area.finish(address);
         }
     }
 
     fn buffer_len(&self, td: u32) -> usize {
-        let current = self.read32(td + 4);
+        let current = self.area.read32(td + 4);
         if current == 0 {
             0
         } else {
-            self.read32(td + 12).wrapping_sub(current) as usize + 1
+            self.area.read32(td + 12).wrapping_sub(current) as usize + 1
         }
     }
 
     /// Run every TD the control ED has: whether it still has some.
     fn run_control_ed(&mut self, ed: u32) -> bool {
-        let control = self.read32(ed);
+        let control = self.area.read32(ed);
         if control & (1 << 14) != 0 {
             return self.head_td(ed).is_some();
         }
@@ -506,34 +490,27 @@ impl Ohci {
 
     /// Run one control TD against `device`: its condition code.
     fn run_control_td(&mut self, ed: u32, td: u32, device: usize) -> u32 {
-        let control = self.read32(td);
+        let control = self.area.read32(td);
         let pid = (control >> 19) & 3;
         let asked = self.buffer_len(td);
-        let current = self.read32(td + 4);
-        let data_stage = self
-            .transfer
-            .filter(|t| t.length > 0 && !t.data_done)
-            .map(|t| t.inward);
+        let current = self.area.read32(td + 4);
+        let data_stage = Transfer::data_stage(self.transfer);
         match (pid, data_stage) {
             (0, _) => self.run_setup(ed, td, device, control, asked),
             (1, Some(false)) => {
                 let bytes = (0..asked as u32)
-                    .map(|at| self.read8(current + at))
+                    .map(|at| self.area.read8(current + at))
                     .collect();
-                if let Some((interface, value)) = self.world.devices[device].expect_output.take() {
-                    self.world.devices[device]
-                        .outputs
-                        .push((interface, value, bytes));
-                }
+                self.world.control_out(device, bytes);
                 self.data_done();
                 self.retire(ed, td, 0, 0);
                 0
             }
             (2, Some(true)) => {
-                let data = std::mem::take(&mut self.world.devices[device].control_in);
-                let moved = data.len().min(asked);
-                for (at, &byte) in data.iter().take(moved).enumerate() {
-                    self.write8(current + at as u32, byte);
+                let data = self.world.control_in(device, asked);
+                let moved = data.len();
+                for (at, &byte) in data.iter().enumerate() {
+                    self.area.write8(current + at as u32, byte);
                 }
                 self.data_done();
                 let rounding = control & (1 << 18) != 0;
@@ -560,49 +537,27 @@ impl Ohci {
         if asked != 8 || (control >> 24) & 3 != 2 {
             self.violation(format!("a SETUP TD of {control:#x}, {asked} bytes"));
         }
-        let current = self.read32(td + 4);
-        let setup: [u8; 8] = core::array::from_fn(|at| self.read8(current + at as u32));
-        let length = usize::from(u16::from_le_bytes([setup[6], setup[7]]));
-        let packet = (self.read32(ed) >> 16) & 0x7FF;
-        let own = u32::from(self.world.devices[device].device_descriptor[7]);
-        if length > 8 && packet != own {
-            self.violation(format!(
-                "a request of {length} bytes to a control endpoint of {own} set up as {packet}"
-            ));
-        }
-        if self.world.setup(device, setup).is_err() {
-            self.transfer = None;
+        let current = self.area.read32(td + 4);
+        let setup: [u8; 8] = core::array::from_fn(|at| self.area.read8(current + at as u32));
+        let packet = ((self.area.read32(ed) >> 16) & 0x7FF) as usize;
+        self.transfer = self
+            .world
+            .begin_control(device, setup, packet, &mut self.violations);
+        if self.transfer.is_none() {
             self.retire(ed, td, CC_STALL, 0);
             return CC_STALL;
         }
-        self.transfer = Some(Transfer {
-            inward: setup[0] & 0x80 != 0,
-            length,
-            data_done: false,
-        });
         self.retire(ed, td, 0, 0);
         0
     }
 
     fn run_status(&mut self, ed: u32, td: u32, device: usize, pid: u32, asked: usize) -> u32 {
-        let Some(transfer) = self.transfer.take() else {
-            self.violation("a status stage with no SETUP before it".into());
-            self.retire(ed, td, 0, 0);
-            return 0;
-        };
-        if transfer.length > 0 && !transfer.data_done {
-            self.violation("a status stage before the data stage".into());
+        if pid == 0 {
+            self.violation("a status stage of PID SETUP".into());
         }
-        // The other way from the data, and IN when there was none.
-        let wanted = if transfer.inward && transfer.length > 0 {
-            1
-        } else {
-            2
-        };
-        if pid != wanted || asked != 0 {
-            self.violation(format!("a status TD of PID {pid}, {asked} bytes"));
-        }
-        self.world.status_done(device);
+        let transfer = self.transfer.take();
+        self.world
+            .end_control(device, transfer, pid == 2, asked, &mut self.violations);
         self.retire(ed, td, 0, 0);
         0
     }
@@ -615,7 +570,7 @@ impl Ohci {
         let Some(device) = self.device_of(ed) else {
             return;
         };
-        let endpoint = ((self.read32(ed) >> 7) & 0xF) as u8;
+        let endpoint = ((self.area.read32(ed) >> 7) & 0xF) as u8;
         if self.stall_next > 0 {
             self.stall_next -= 1;
             self.retire(ed, td, CC_STALL, self.buffer_len(td));
@@ -625,19 +580,14 @@ impl Ohci {
             self.retire(ed, td, CC_STALL, self.buffer_len(td));
             return;
         }
-        let report = self.world.devices[device]
-            .reports
-            .iter_mut()
-            .find(|(number, _)| *number == endpoint)
-            .and_then(|(_, queue)| queue.pop_front());
-        let Some(report) = report else {
+        let Some(report) = self.world.next_report(device, endpoint) else {
             return;
         };
         let asked = self.buffer_len(td);
-        let current = self.read32(td + 4);
+        let current = self.area.read32(td + 4);
         let moved = report.len().min(asked);
         for (at, &byte) in report.iter().take(moved).enumerate() {
-            self.write8(current + at as u32, byte);
+            self.area.write8(current + at as u32, byte);
         }
         self.retire(ed, td, 0, asked - moved);
     }
@@ -654,7 +604,7 @@ impl Ohci {
             let Some(itd) = self.head_td(ed) else {
                 return;
             };
-            let control = self.read32(itd);
+            let control = self.area.read32(itd);
             let start = (control & 0xFFFF) as u16;
             let count = (control >> 24) & 7;
             if count != 0 {
@@ -678,7 +628,7 @@ impl Ohci {
     }
 
     fn iso_address(&self, ed: u32) -> u8 {
-        let control = self.read32(ed);
+        let control = self.area.read32(ed);
         let number = ((control >> 7) & 0xF) as u8;
         if (control >> 11) & 3 == 2 {
             0x80 | number
@@ -689,19 +639,19 @@ impl Ohci {
 
     /// Move the ITD's one packet, and retire it.
     fn move_packet(&mut self, ed: u32, itd: u32) {
-        let offset = self.read32(itd + 16) & 0xFFFF;
+        let offset = self.area.read32(itd + 16) & 0xFFFF;
         if offset & 0xE000 != 0xE000 {
             self.violation(format!("an ITD offset of {offset:#x}"));
         }
-        let page = self.read32(itd + 4) & !0xFFF;
-        let end = self.read32(itd + 12);
+        let page = self.area.read32(itd + 4) & !0xFFF;
+        let end = self.area.read32(itd + 12);
         let start = page | (offset & 0xFFF);
         if offset & 0x1000 != 0 || end & !0xFFF != page {
             self.violation(format!("an ITD buffer {start:#x}..={end:#x} across a page"));
         }
         let size = end.wrapping_sub(start) as usize + 1;
-        let packet = ((self.read32(ed) >> 16) & 0x7FF) as usize;
-        let inward = (self.read32(ed) >> 11) & 3 == 2;
+        let packet = ((self.area.read32(ed) >> 16) & 0x7FF) as usize;
+        let inward = (self.area.read32(ed) >> 11) & 3 == 2;
         if size > packet {
             self.violation(format!("an ITD of {size} bytes for packets of {packet}"));
         }
@@ -718,12 +668,14 @@ impl Ohci {
             let n = traffic.sent;
             traffic.sent += 1;
             for at in 0..length {
-                self.write8(start + at as u32, ((n + at) % 251) as u8);
+                self.area.write8(start + at as u32, ((n + at) % 251) as u8);
             }
             let code = if length < size { CC_DATA_UNDERRUN } else { 0 };
             self.retire_iso(ed, itd, 0, Some((code, length)));
         } else {
-            let bytes = (0..size as u32).map(|at| self.read8(start + at)).collect();
+            let bytes = (0..size as u32)
+                .map(|at| self.area.read8(start + at))
+                .collect();
             self.iso
                 .entry((device, self.iso_address(ed)))
                 .or_default()
@@ -735,131 +687,41 @@ impl Ohci {
 
     /// Retire an ITD: its own condition code, and its packet's status word.
     fn retire_iso(&mut self, ed: u32, itd: u32, code: u32, packet: Option<(u32, usize)>) {
-        let control = self.read32(itd);
-        self.write32(itd, (control & 0x0FFF_FFFF) | (code << 28));
+        let control = self.area.read32(itd);
+        self.area
+            .write32(itd, (control & 0x0FFF_FFFF) | (code << 28));
         if let Some((status, size)) = packet {
-            let word = self.read32(itd + 16) & 0xFFFF_0000;
-            self.write32(itd + 16, word | (status << 12) | size as u32);
+            let word = self.area.read32(itd + 16) & 0xFFFF_0000;
+            self.area
+                .write32(itd + 16, word | (status << 12) | size as u32);
         }
-        let next = self.read32(itd + 8);
-        let head = self.read32(ed + 8);
-        self.write32(ed + 8, next | (head & 2));
-        self.write32(itd + 8, self.done_head);
+        let next = self.area.read32(itd + 8);
+        let head = self.area.read32(ed + 8);
+        self.area.write32(ed + 8, next | (head & 2));
+        self.area.write32(itd + 8, self.done_head);
         self.done_head = itd;
         self.finish(&[itd, itd + 16, ed + 8]);
     }
-
-    // -----------------------------------------------------------------------
-    // Memory, by the controller's addresses
-    // -----------------------------------------------------------------------
-
-    fn offset(&self, address: u32) -> usize {
-        let page = address & !0xFFF;
-        let index = self
-            .pages
-            .iter()
-            .position(|&p| p == page)
-            .unwrap_or_else(|| panic!("an address outside the area: {address:#x}"));
-        index * 4096 + (address & 0xFFF) as usize
-    }
-
-    fn read32(&self, address: u32) -> u32 {
-        let at = self.offset(address);
-        u32::from_le_bytes(self.memory[at..at + 4].try_into().expect("four bytes"))
-    }
-
-    fn write32(&mut self, address: u32, value: u32) {
-        let at = self.offset(address);
-        self.fence.wrote(at);
-        self.memory[at..at + 4].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn write16(&mut self, address: u32, value: u16) {
-        let at = self.offset(address);
-        self.fence.wrote(at);
-        self.memory[at..at + 2].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn read8(&self, address: u32) -> u8 {
-        self.memory[self.offset(address)]
-    }
-
-    fn write8(&mut self, address: u32, value: u8) {
-        let at = self.offset(address);
-        self.fence.wrote(at);
-        self.memory[at] = value;
-    }
 }
 
-// ---------------------------------------------------------------------------
-// The driver's view
-// ---------------------------------------------------------------------------
-
-/// The registers.
-#[derive(Debug)]
-pub(in crate::tests) struct Regs(pub(in crate::tests) Shared);
-/// The memory.
-#[derive(Debug)]
-pub(in crate::tests) struct Memory(pub(in crate::tests) Shared);
-/// The time.
-#[derive(Debug)]
-pub(in crate::tests) struct Time(pub(in crate::tests) Shared);
-
-impl Registers for Regs {
-    fn read32(&self, offset: u32) -> u32 {
-        self.0.borrow().read(offset)
+impl Walked for Ohci {
+    fn area(&self) -> &Area {
+        &self.area
     }
-    fn write32(&mut self, offset: u32, value: u32) {
-        self.0.borrow_mut().write(offset, value);
+    fn area_mut(&mut self) -> (&mut Area, &mut Vec<String>) {
+        (&mut self.area, &mut self.violations)
     }
-}
-
-impl Dma for Memory {
-    fn len(&self) -> usize {
-        self.0.borrow().memory.len()
+    fn read_register(&self, offset: u32) -> u32 {
+        self.read(offset)
     }
-    fn read32(&self, offset: usize) -> u32 {
-        assert_eq!(offset % 4, 0, "an aligned word");
-        let model = &mut *self.0.borrow_mut();
-        model.fence.read(offset, &mut model.violations);
-        u32::from_le_bytes(
-            model.memory[offset..offset + 4]
-                .try_into()
-                .expect("four bytes"),
-        )
+    fn write_register(&mut self, offset: u32, value: u32) {
+        self.write(offset, value);
     }
-    fn write32(&mut self, offset: usize, value: u32) {
-        assert_eq!(offset % 4, 0, "an aligned word");
-        let mut model = self.0.borrow_mut();
-        model.fence.write(offset);
-        model.memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    fn now(&self) -> u64 {
+        self.world.now
     }
-    fn read8(&self, offset: usize) -> u8 {
-        let model = &mut *self.0.borrow_mut();
-        model.fence.read(offset, &mut model.violations);
-        model.memory[offset]
-    }
-    fn write8(&mut self, offset: usize, value: u8) {
-        let mut model = self.0.borrow_mut();
-        model.fence.write(offset);
-        model.memory[offset] = value;
-    }
-    fn device_address(&self, offset: usize) -> Option<u32> {
-        let model = self.0.borrow();
-        let page = model.pages.get(offset / 4096)?;
-        Some(page + (offset % 4096) as u32)
-    }
-    fn barrier(&self) {
-        self.0.borrow_mut().fence.barrier();
-    }
-}
-
-impl Clock for Time {
-    fn now_nanos(&self) -> u64 {
-        self.0.borrow().world.now
-    }
-    fn sleep_nanos(&mut self, nanos: u64) {
-        self.0.borrow_mut().advance(nanos);
+    fn advance(&mut self, nanos: u64) {
+        Ohci::advance(self, nanos);
     }
 }
 
@@ -889,13 +751,4 @@ pub(in crate::tests) fn headset() -> Device {
         configuration,
         &[(1, "Ferrix"), (2, "Model Headset")],
     )
-}
-
-/// A low-speed keyboard: one boot-protocol interface, interrupt IN on
-/// endpoint 1, 8 bytes.
-pub(in crate::tests) fn low_speed_keyboard() -> Device {
-    let mut keyboard = super::sem_keyboard();
-    keyboard.speed = Speed::Low;
-    keyboard.device_descriptor[7] = 8;
-    keyboard
 }

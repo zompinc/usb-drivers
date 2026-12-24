@@ -4,13 +4,14 @@
 
 use std::vec::Vec;
 
-use super::model::ohci::{Memory, Ohci, Regs, Shared, Time, headset, low_speed_keyboard};
+use super::model::ohci::{Memory, Ohci, Regs, Shared, Time, headset};
+use super::model::sem_keyboard as low_speed_keyboard;
 use crate::host::{Data, Endpoint, Error, Host, Place, RootReset, Target};
 use crate::ohci::{AREA_BYTES, Controller, ISO_HELD, ISO_QUEUED};
 use crate::usb::{CONFIGURATION, DEVICE, Setup, Speed};
 use crate::{Clock, MILLISECOND, Parts};
 
-type Hc = Controller<Regs, Memory, Time>;
+type Hc = Controller<Regs<Ohci>, Memory<Ohci>, Time<Ohci>>;
 
 const MICROPHONE: Endpoint = Endpoint {
     number: 3,
@@ -23,7 +24,7 @@ const EARPIECE: Endpoint = Endpoint {
     interval: 1,
 };
 
-fn parts(model: &Shared) -> Parts<Regs, Memory, Time> {
+fn parts(model: &Shared) -> Parts<Regs<Ohci>, Memory<Ohci>, Time<Ohci>> {
     Parts {
         registers: Regs(model.clone()),
         memory: Memory(model.clone()),
@@ -119,7 +120,7 @@ fn firmware_is_asked_to_let_go_of_the_controller() {
 #[test]
 fn too_little_memory_is_refused() {
     let model = Ohci::new();
-    model.borrow_mut().memory.truncate(AREA_BYTES - 4096);
+    model.borrow_mut().area.memory.truncate(AREA_BYTES - 4096);
     let error = Controller::start(parts(&model))
         .map(|_| ())
         .map_err(|(e, _)| e);
