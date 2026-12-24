@@ -4,7 +4,7 @@
 //! [`Port`]: crate::Port
 //! [`Endpoints`]: usb_function::Endpoints
 
-use usb_function::{EndpointInfo, TransferKind};
+use usb_function::{EndpointInfo, Speed, TransferKind};
 
 use crate::ring::Ring;
 
@@ -27,6 +27,17 @@ pub(crate) struct Slot<const B: usize> {
     /// Bytes a bulk or interrupt IN transfer has taken and the driver has
     /// not finished sending.
     in_flight: usize,
+    /// The driver's packet size at the bus's speed: an OUT read of this
+    /// many bytes takes one packet, where a larger one would take several.
+    pub(crate) driver_packet: u16,
+}
+
+/// The largest packet USB 2.0 allows at full speed, by transfer type.
+pub(crate) const fn full_speed_limit(kind: TransferKind) -> u16 {
+    match kind {
+        TransferKind::Bulk | TransferKind::Interrupt => 64,
+        TransferKind::Isochronous => 1023,
+    }
 }
 
 impl<const B: usize> Slot<B> {
@@ -39,7 +50,17 @@ impl<const B: usize> Slot<B> {
             zero_packets: true,
             ring: Ring::new(),
             in_flight: 0,
+            driver_packet: info.max_packet,
         }
+    }
+
+    /// The driver's packet size at `speed`, as `run` allocated the
+    /// endpoint.
+    pub(crate) fn set_speed(&mut self, speed: Speed) {
+        self.driver_packet = match speed {
+            Speed::High => self.info.max_packet,
+            Speed::Full => self.info.max_packet.min(full_speed_limit(self.info.kind)),
+        };
     }
 
     pub(crate) const fn active(&self) -> Option<EndpointInfo> {
@@ -143,24 +164,27 @@ impl<const B: usize> Slot<B> {
     /// packet is refused with NAK meanwhile); an isochronous one never
     /// waits, and a packet with no room is dropped.
     ///
-    /// The size is the one the driver allocated the endpoint with, not the
-    /// setting's: a host can send a packet too long for the setting, and
-    /// the driver would fail on it again and again in a smaller buffer.
+    /// The size is the driver's packet, not the setting's: a host can send
+    /// a packet too long for the setting, and the driver would fail on it
+    /// again and again in a smaller buffer; and a larger buffer would have
+    /// the driver join packets into it.
     pub(crate) fn room(&self) -> Option<usize> {
         let info = self.active.filter(|info| !info.is_in())?;
-        let size = usize::from(self.info.max_packet.max(info.max_packet));
+        let size = usize::from(self.driver_packet);
         (info.kind == TransferKind::Isochronous || self.ring.free() >= size).then_some(size)
     }
 
-    /// Keep a received packet, cut to the setting's packet size: whether
-    /// any of it was kept.
+    /// Keep a received packet, an isochronous one cut to the setting's
+    /// packet size: whether any of it was kept.
     pub(crate) fn received(&mut self, bytes: &[u8]) -> bool {
         let Some(info) = self.active else {
             return false;
         };
-        let (bytes, _) = bytes.split_at(bytes.len().min(usize::from(info.max_packet)));
         match info.kind {
-            TransferKind::Isochronous => self.ring.push_packet(bytes) && !bytes.is_empty(),
+            TransferKind::Isochronous => {
+                let (bytes, _) = bytes.split_at(bytes.len().min(usize::from(info.max_packet)));
+                self.ring.push_packet(bytes) && !bytes.is_empty()
+            }
             TransferKind::Bulk | TransferKind::Interrupt => self.ring.push(bytes) > 0,
         }
     }

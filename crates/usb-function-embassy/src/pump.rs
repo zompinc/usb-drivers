@@ -9,12 +9,12 @@ use core::task::Poll;
 use embassy_futures::join::{join_array, join3};
 use embassy_futures::yield_now;
 use embassy_usb_driver::{
-    Bus, Driver, EndpointAddress, EndpointConfig, EndpointIn, EndpointInterval, EndpointOut,
-    EndpointType, Event,
+    Bus, Driver, EndpointAddress, EndpointConfig, EndpointError, EndpointIn, EndpointInterval,
+    EndpointOut, EndpointType, Event,
 };
 use usb_function::{Effect, EndpointInfo, Speed, Status, TransferKind};
 
-use crate::slot::Slot;
+use crate::slot::{Slot, full_speed_limit};
 use crate::{Answer, CONTROL_BYTES, Request, State};
 
 /// The control endpoint's packet size: what USB 2.0 allows at every speed
@@ -57,10 +57,10 @@ pub async fn run<'d, D: Driver<'d>, const N: usize, const B: usize>(
 
 /// The driver's configuration for `info`, as the fastest speed has it.
 fn config(info: &EndpointInfo) -> EndpointConfig {
-    let (kind, full_speed_limit) = match info.kind {
-        TransferKind::Bulk => (EndpointType::Bulk, 64),
-        TransferKind::Interrupt => (EndpointType::Interrupt, 64),
-        TransferKind::Isochronous => (EndpointType::Isochronous, 1023),
+    let kind = match info.kind {
+        TransferKind::Bulk => EndpointType::Bulk,
+        TransferKind::Interrupt => EndpointType::Interrupt,
+        TransferKind::Isochronous => EndpointType::Isochronous,
     };
     let interval =
         EndpointInterval::from_b_interval(embassy_usb_driver::Speed::High, kind, info.interval);
@@ -70,7 +70,7 @@ fn config(info: &EndpointInfo) -> EndpointConfig {
         info.max_packet,
         interval,
     );
-    config.full_speed_max_packet_size = info.max_packet.min(full_speed_limit);
+    config.full_speed_max_packet_size = info.max_packet.min(full_speed_limit(info.kind));
     config
 }
 
@@ -96,7 +96,9 @@ async fn control<BUS: Bus, const N: usize, const B: usize>(
         match event {
             Event::Reset(at) => {
                 for slot in &state.slots {
-                    slot.borrow_mut().wanted = None;
+                    let mut slot = slot.borrow_mut();
+                    slot.wanted = None;
+                    slot.set_speed(speed(at));
                 }
                 reconcile(&mut bus, state, false).await;
                 ask(state, Request::Reset(speed(at))).await;
@@ -171,10 +173,12 @@ async fn carry_out<BUS: Bus, const N: usize, const B: usize>(
         }
         Answer::Out(length) => {
             let data = bytes.get_mut(..length).unwrap_or_default();
-            let Ok(received) = bus.control_data_out(data).await else {
-                // Too long, or abandoned for a new request: a stall ends
-                // the first and is overtaken by the second.
-                return bus.control_reject().await;
+            let received = match bus.control_data_out(data).await {
+                Ok(received) => received,
+                // Longer than asked for.
+                Err(EndpointError::BufferOverflow) => return bus.control_reject().await,
+                // Abandoned for a new request: a stall now would hit that.
+                Err(_) => return,
             };
             let data = data.get(..received).unwrap_or_default();
             if let Some(to) = state.control.borrow_mut().bytes.get_mut(..data.len()) {
@@ -220,25 +224,44 @@ async fn apply<BUS: Bus, const N: usize, const B: usize>(
 /// halt cleared, enabled again: a transfer under way is dropped and the
 /// data toggle goes back to DATA0) when its setting changed, and for a new
 /// configuration, `restart`, as USB 2.0 §9.1.1.5 has it.
+///
+/// Every endpoint is disabled first, then the pumps are polled once before
+/// any is enabled again: the driver ends a transfer only when it finds its
+/// endpoint disabled, so one disabled and enabled within a poll would go
+/// on with the old setting's bytes.
 async fn reconcile<BUS: Bus, const N: usize, const B: usize>(
     bus: &mut BUS,
     state: &State<N, B>,
     restart: bool,
 ) {
-    for slot in &state.slots {
+    let mut restarted = [false; N];
+    for (slot, restarted) in state.slots.iter().zip(&mut restarted) {
+        let (address, wanted, active) = {
+            let slot = slot.borrow();
+            (slot.info.address, slot.wanted, slot.active())
+        };
+        let kept = wanted.is_some() && active.is_some();
+        *restarted = kept && (restart || wanted != active);
+        if *restarted || (active.is_some() && wanted.is_none()) {
+            bus.endpoint_set_enabled(EndpointAddress::from(address), false)
+                .await;
+            slot.borrow_mut().set_active(None);
+        }
+    }
+    if restarted.contains(&true) {
+        yield_now().await;
+    }
+    for (slot, restarted) in state.slots.iter().zip(restarted) {
         let (address, wanted, active) = {
             let slot = slot.borrow();
             (slot.info.address, slot.wanted, slot.active())
         };
         let address = EndpointAddress::from(address);
-        let kept = wanted.is_some() && active.is_some();
-        if kept && (restart || wanted != active) {
-            bus.endpoint_set_enabled(address, false).await;
-            slot.borrow_mut().set_active(None);
-            bus.endpoint_set_stalled(address, false).await;
+        if wanted.is_some() && active.is_none() {
+            if restarted {
+                bus.endpoint_set_stalled(address, false).await;
+            }
             bus.endpoint_set_enabled(address, true).await;
-        } else if wanted.is_some() != active.is_some() {
-            bus.endpoint_set_enabled(address, wanted.is_some()).await;
         }
         slot.borrow_mut().set_active(wanted);
     }
