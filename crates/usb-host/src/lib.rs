@@ -26,8 +26,9 @@
 //! * [`xhci`]: that one -- the hand-over from firmware, its rings, device
 //!   slots, and control, interrupt, bulk and isochronous transfers;
 //! * `dwc2` (feature `dwc2`): Synopsys's USB 2.0 OTG controller as a host,
-//!   in its descriptor DMA mode -- control transfers and interrupt pipes,
-//!   with buffers the processor may cache;
+//!   in its descriptor DMA mode -- control transfers, interrupt pipes and
+//!   isochronous endpoints of up to three transactions a microframe, with
+//!   buffers the processor may cache;
 //! * `storage` (feature `storage`): a disk over the bulk-only transport;
 //! * [`uac`]: USB Audio Class 2.0 headsets -- their streams, read from
 //!   the configuration, the requests that set them going, and

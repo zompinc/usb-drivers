@@ -7,7 +7,7 @@ use std::vec::Vec;
 
 use super::model::dwc2::{Dwc2, Memory, Regs, Shared, Time};
 use super::model::{keyboard, sem_keyboard, usb2514b};
-use crate::dwc2::{AREA_BYTES, Controller, MAX_PIPES, PIPE_DESCRIPTORS};
+use crate::dwc2::{BASE_AREA_BYTES, Controller, MAX_PIPES, PIPE_DESCRIPTORS};
 use crate::host::{Data, Endpoint, Error, Host, Packet, Place, RootReset, Target};
 use crate::usb::{CONFIGURATION, DEVICE, Setup, Speed};
 use crate::{Clock, MILLISECOND, Parts};
@@ -140,7 +140,11 @@ fn a_core_that_is_not_a_dwc2_cannot_host_or_has_no_descriptor_dma_is_refused() {
 #[test]
 fn too_little_memory_is_refused() {
     let model = Dwc2::new();
-    model.borrow_mut().area.memory.truncate(AREA_BYTES - 4096);
+    model
+        .borrow_mut()
+        .area
+        .memory
+        .truncate(BASE_AREA_BYTES - 4096);
     assert_eq!(start_error(&model), Some(Error::Memory));
 }
 

@@ -546,21 +546,28 @@ impl Model {
     }
 
     /// The `wMaxPacketSize` of isochronous endpoint `endpoint` of `device`,
-    /// if its configuration has one.
-    pub(super) fn iso_endpoint(&self, device: usize, endpoint: u8) -> Option<usize> {
+    /// if its configuration has one: its first alternate setting's.
+    fn iso_endpoint(&self, device: usize, endpoint: u8) -> Option<usize> {
+        self.iso_sizes(device, endpoint).first().copied()
+    }
+
+    /// Every `wMaxPacketSize` isochronous endpoint `endpoint` of `device`
+    /// has, an alternate setting's each.
+    pub(super) fn iso_sizes(&self, device: usize, endpoint: u8) -> Vec<usize> {
         let bytes = &self.devices[device].configuration;
+        let mut sizes = Vec::new();
         let mut at = 0;
         while at + 7 <= bytes.len() {
             let length = usize::from(bytes[at]).max(1);
             if bytes[at + 1] == 5 && bytes[at + 2] == endpoint && bytes[at + 3] & 3 == 1 {
-                return Some(usize::from(u16::from_le_bytes([
+                sizes.push(usize::from(u16::from_le_bytes([
                     bytes[at + 4],
                     bytes[at + 5],
                 ])));
             }
             at += length;
         }
-        None
+        sizes
     }
 
     /// At the end of a frame: a stream whose last microframe had nothing
