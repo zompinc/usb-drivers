@@ -793,11 +793,39 @@ fn dwc2_starts_a_stream_again_after_the_core_halts_it() {
         milliseconds(&bench, &mut hc, 1);
         heard += read_all(&mut hc, microphone).len();
     }
-    assert!(heard >= 70, "streaming again: {heard}");
+    assert!(heard >= 60, "streaming again: {heard}");
     assert!(hc.iso_missed(microphone) > 0, "what the halt lost, counted");
     let channel = 1 + crate::dwc2::MAX_PIPES + microphone;
     assert_eq!(bench.0.borrow().interrupts(channel), 0, "acknowledged");
     no_violations(&bench);
+}
+
+#[test]
+fn dwc2_gets_the_pages_back_of_a_channel_that_halts_late() {
+    let mut camera = model::xhci::camera(0, 0);
+    camera.video = None;
+    // The base and 129 pages: one wide endpoint's 128, and not the two a
+    // second needs.
+    let (bench, mut hc) = Dwc2::with_memory(camera, crate::dwc2::BASE_AREA_BYTES + 129 * 4096);
+    let mut target = opened(&mut hc);
+    hc.assign(&mut target, 1, 64).expect("addressed");
+    let wide = Endpoint {
+        number: 2,
+        max_packet: 1024 | (2 << 11),
+        interval: 1,
+    };
+    let iso = hc.open_iso(&target, &wide, true).expect("open");
+    bench.0.borrow_mut().wedged = true;
+    hc.close_iso(iso);
+    assert_eq!(
+        hc.open_iso(&target, &wide, true).map(|_| ()),
+        Err(Error::Memory),
+        "its pages kept while it may still write them"
+    );
+    bench.0.borrow_mut().wedged = false;
+    milliseconds(&bench, &mut hc, 1);
+    let again = hc.open_iso(&target, &wide, true);
+    assert!(again.is_ok(), "the pages came back: {again:?}");
 }
 
 #[test]

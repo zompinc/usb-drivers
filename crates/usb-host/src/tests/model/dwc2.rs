@@ -475,6 +475,8 @@ impl Dwc2 {
         }
         self.channels[n].character = value & !(3 << 30);
         if enable {
+            // What was put out while it was halted, before it runs again.
+            self.check_deactivated();
             self.start(n);
         }
     }
