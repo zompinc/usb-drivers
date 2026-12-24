@@ -64,6 +64,7 @@ const FIFO_DEPTH: u32 = 0x380;
 
 const INT_HALTED: u32 = 1 << 1;
 const INT_STALL: u32 = 1 << 3;
+const INT_BABBLE: u32 = 1 << 8;
 const INT_TRANSACTION: u32 = 1 << 7;
 const INT_COMPLETE: u32 = 1 << 0;
 const INT_NO_DESCRIPTOR: u32 = 1 << 11;
@@ -143,6 +144,10 @@ pub(in crate::tests) struct Dwc2 {
     pub(in crate::tests) iso: BTreeMap<(usize, u8), IsoTraffic>,
     /// Bytes each isochronous IN packet comes short by.
     pub(in crate::tests) iso_short: usize,
+    /// Halt on this many of the next active isochronous descriptors with
+    /// babble, leaving them active, as a core does for a device that sends
+    /// past its packet.
+    pub(in crate::tests) iso_babble: usize,
     /// Pass over this many of the next active isochronous descriptors, as a
     /// core too busy for them: they stay active.
     pub(in crate::tests) iso_skip: usize,
@@ -185,6 +190,7 @@ impl Dwc2 {
             wedged: false,
             iso: BTreeMap::new(),
             iso_short: 0,
+            iso_babble: 0,
             iso_skip: 0,
         }))
     }
@@ -229,6 +235,11 @@ impl Dwc2 {
     /// Whether channel `channel` runs.
     pub(in crate::tests) fn running(&self, channel: usize) -> bool {
         self.channels[channel].running
+    }
+
+    /// Channel `channel`'s `HCINT`.
+    pub(in crate::tests) fn interrupts(&self, channel: usize) -> u32 {
+        self.channels[channel].interrupts
     }
 
     fn violation(&mut self, text: String) {
@@ -523,6 +534,7 @@ impl Dwc2 {
     }
 
     fn run_microframe(&mut self) {
+        self.check_deactivated();
         if self.wedged {
             return;
         }
@@ -610,6 +622,35 @@ impl Dwc2 {
             self.halt(n, INT_COMPLETE);
         } else {
             self.channels[n].index += 1;
+        }
+    }
+
+    /// The isochronous descriptors the driver put out since the last
+    /// microframe: none the core may be reading then, in the (micro)frame
+    /// it was in or the next.
+    fn check_deactivated(&mut self) {
+        let high = self.high_speed();
+        for (offset, when) in core::mem::take(&mut self.area.deactivated) {
+            for n in 0..CHANNELS {
+                let channel = self.channels[n];
+                if !channel.running || (channel.character >> 18) & 3 != 1 {
+                    continue;
+                }
+                let list = u64::from((channel.size >> 8) & 0xFF) + 1;
+                let start = self.area.offset(channel.dma);
+                let Some(index) = offset.checked_sub(start).map(|at| at as u64 / 8) else {
+                    continue;
+                };
+                if index >= list {
+                    continue;
+                }
+                let count = if high { when } else { when / 8 };
+                if index == count % list || index == (count + 1) % list {
+                    self.violation(format!(
+                        "channel {n}: descriptor {index} put out while the core may read it"
+                    ));
+                }
+            }
         }
     }
 
@@ -753,6 +794,11 @@ impl Dwc2 {
         }
         if self.iso_skip > 0 {
             self.iso_skip -= 1;
+            return;
+        }
+        if self.iso_babble > 0 {
+            self.iso_babble -= 1;
+            self.halt(n, INT_BABBLE);
             return;
         }
         let ahead = if high { 2 } else { 8 };

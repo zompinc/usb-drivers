@@ -36,6 +36,9 @@ pub(in crate::tests) struct Area {
     /// each word with its top bit set: a descriptor made active.
     pub(in crate::tests) now: u64,
     pub(in crate::tests) activated: BTreeMap<usize, u64>,
+    /// Words the driver wrote with their top bit cleared that had it set,
+    /// and when: a descriptor put out.
+    pub(in crate::tests) deactivated: Vec<(usize, u64)>,
     /// The driver's barriers so far, and how many there had been when it
     /// last wrote each word: two words written with none between them may
     /// reach memory in either order.
@@ -56,6 +59,7 @@ impl Area {
             stale: vec![false; lines],
             now: 0,
             activated: BTreeMap::new(),
+            deactivated: Vec::new(),
             barriers: 0,
             epochs: BTreeMap::new(),
         }
@@ -275,7 +279,16 @@ impl<M: Walked> Dma for Memory<M> {
         let mut model = self.0.borrow_mut();
         let (area, violations) = model.area_mut();
         area.driver(offset, 4, true, violations);
+        let was = u32::from_le_bytes(
+            area.memory[offset..offset + 4]
+                .try_into()
+                .expect("four bytes"),
+        );
         area.memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        if was & (1 << 31) != 0 && value & (1 << 31) == 0 {
+            let now = area.now;
+            area.deactivated.push((offset, now));
+        }
         let barriers = area.barriers;
         let _ = area.epochs.insert(offset, barriers);
         if value & (1 << 31) != 0 {

@@ -764,6 +764,43 @@ fn dwc2_counts_packets_the_controller_missed_and_never_moves_them_late() {
 }
 
 #[test]
+fn dwc2_never_puts_out_a_descriptor_the_core_may_be_reading() {
+    // A descriptor the core passed over, and the reader away about one
+    // round of the list, at each microframe around it: it comes round as
+    // the reader returns.
+    for extra in 0..24 {
+        let (bench, mut hc, target) = board::<Dwc2>();
+        let microphone = hc.open_iso(&target, &MICROPHONE, true).expect("IN");
+        milliseconds(&bench, &mut hc, 2);
+        let _ = read_all(&mut hc, microphone);
+        bench.0.borrow_mut().iso_skip = 1;
+        bench.sleep(31 * MILLISECOND + extra * MILLISECOND / 8);
+        let _ = read_all(&mut hc, microphone);
+        milliseconds(&bench, &mut hc, 2);
+        no_violations(&bench);
+    }
+}
+
+#[test]
+fn dwc2_starts_a_stream_again_after_the_core_halts_it() {
+    let (bench, mut hc, target) = board::<Dwc2>();
+    let microphone = hc.open_iso(&target, &MICROPHONE, true).expect("IN");
+    milliseconds(&bench, &mut hc, 2);
+    bench.0.borrow_mut().iso_babble = 1;
+    let _ = read_all(&mut hc, microphone);
+    let mut heard = 0;
+    for _ in 0..10 {
+        milliseconds(&bench, &mut hc, 1);
+        heard += read_all(&mut hc, microphone).len();
+    }
+    assert!(heard >= 70, "streaming again: {heard}");
+    assert!(hc.iso_missed(microphone) > 0, "what the halt lost, counted");
+    let channel = 1 + crate::dwc2::MAX_PIPES + microphone;
+    assert_eq!(bench.0.borrow().interrupts(channel), 0, "acknowledged");
+    no_violations(&bench);
+}
+
+#[test]
 fn dwc2_moves_a_full_speed_headset_s_packets_a_frame_each_way() {
     let (bench, mut hc) = Dwc2::with(model::ohci::headset());
     let mut target = opened_at(&mut hc, Speed::Full);
