@@ -181,6 +181,27 @@ impl Data<'_> {
     pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// The data stage's length, for a controller that moves at most `most`
+    /// bytes in one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLong`] for more than `most`, more than `setup` asks
+    /// for, or data the other way from `setup`: IN bytes for an OUT request
+    /// would hand back whatever the controller's buffer last held.
+    pub const fn checked(&self, setup: &Setup, most: usize) -> Result<usize, Error> {
+        let length = self.len();
+        let against = match self {
+            Data::None => false,
+            Data::In(_) => !setup.is_in(),
+            Data::Out(_) => setup.is_in(),
+        };
+        if length > most || length > setup.length as usize || (against && length > 0) {
+            return Err(Error::TooLong);
+        }
+        Ok(length)
+    }
 }
 
 /// A root port, as its status register says.

@@ -499,10 +499,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         setup: &Setup,
         data: Data<'_>,
     ) -> Result<usize, Error> {
-        let length = data.len();
-        if length > CONTROL_BYTES || length > usize::from(setup.length) {
-            return Err(Error::TooLong);
-        }
+        let length = data.checked(setup, CONTROL_BYTES)?;
         if let Data::Out(bytes) = &data {
             self.memory.write_bytes(CONTROL_BUFFER, bytes);
         }

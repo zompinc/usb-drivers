@@ -3,6 +3,7 @@
 
 mod absolute;
 mod bus;
+mod control;
 mod dma;
 mod isochronous;
 mod model;

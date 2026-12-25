@@ -1467,10 +1467,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         setup: &Setup,
         data: Data<'_>,
     ) -> Result<usize, Error> {
-        let length = data.len();
-        if length > PAGE || length > usize::from(setup.length) {
-            return Err(Error::TooLong);
-        }
+        let length = data.checked(setup, PAGE)?;
         if self.dead {
             return Err(Error::Unresponsive);
         }
