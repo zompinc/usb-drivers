@@ -31,6 +31,10 @@
 //! on the root port itself, and a high-speed device behind any number of
 //! high-speed hubs, are driven. Bulk transfers are not yet.
 //!
+//! The ESP32-P4's high-speed port fails a low-speed device's first
+//! transaction, under ESP-IDF's driver as well
+//! (espressif/esp-idf#19782); a full-speed one works.
+//!
 //! # The memory
 //!
 //! At least [`BASE_AREA_BYTES`], and [`AREA_BYTES`] for isochronous
