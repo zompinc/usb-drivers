@@ -5,6 +5,7 @@ mod absolute;
 mod bus;
 mod control;
 mod dma;
+mod dwc2;
 mod isochronous;
 mod model;
 mod ohci;

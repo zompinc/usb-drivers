@@ -52,7 +52,7 @@ mod isochronous;
 pub use crate::host::{
     CONTROL_BYTES, Data, Error, PIPE_BYTES, Packet, RootPort, RootReset, Target,
 };
-use crate::host::{Endpoint, Host, Place};
+use crate::host::{Endpoint, Host, Place, set_address};
 use crate::usb::{Setup, Speed};
 use crate::{Clock, Dma, MILLISECOND, Parts, Registers, wait_for};
 pub use isochronous::{ISO_BYTES, ISO_HELD, ISO_QUEUED, MAX_ISOS};
@@ -293,9 +293,6 @@ const POWER_SETTLE: u64 = 20 * MILLISECOND;
 /// How long after an ED is taken out of a list the controller may still be
 /// reading it: the frame it is in, and one more.
 const UNLINK_WAIT: u64 = 2 * MILLISECOND;
-/// The rest after `SET_ADDRESS`: two milliseconds by the specification,
-/// ten as Linux gives.
-const ADDRESS_RECOVERY: u64 = 10 * MILLISECOND;
 
 // ---------------------------------------------------------------------------
 // The controller
@@ -1052,24 +1049,12 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
     /// Nothing to do: a device in the default state answers at address
     /// zero, and the control ED is written for each transfer.
     fn open(&mut self, place: &Place) -> Result<Target, Error> {
-        Ok(Target {
-            address: 0,
-            speed: place.speed,
-            max_packet: place.speed.default_max_packet(),
-            translator: None,
-            slot: 0,
-            route: place.route,
-            root_port: place.root_port,
-        })
+        Ok(place.default_target())
     }
 
     /// `SET_ADDRESS`, and the rest the device is owed after it.
     fn assign(&mut self, target: &mut Target, address: u8, max_packet: u16) -> Result<(), Error> {
-        let _ = self.control(target, &Setup::set_address(address), Data::None)?;
-        self.clock.sleep_nanos(ADDRESS_RECOVERY);
-        target.address = address;
-        target.max_packet = max_packet;
-        Ok(())
+        set_address(self, target, address, max_packet)
     }
 
     fn control(&mut self, target: &Target, setup: &Setup, data: Data<'_>) -> Result<usize, Error> {

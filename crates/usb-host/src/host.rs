@@ -20,8 +20,8 @@
 //! The rest -- root ports, control transfers, interrupt IN pipes -- is what
 //! `crate::ehci::Controller` always offered.
 
-use crate::Clock;
 use crate::usb::{CONFIGURATION, Configuration, DEVICE, Setup, Speed, is_control_packet};
+use crate::{Clock, MILLISECOND};
 
 /// The largest control data stage every controller moves; xHCI moves a
 /// page ([`Host::control_bytes`]).
@@ -119,6 +119,45 @@ pub struct Place {
     pub speed: Speed,
     /// As [`Target::translator`].
     pub translator: Option<(u8, u8)>,
+}
+
+#[cfg(any(feature = "ehci", feature = "ohci", feature = "dwc2"))]
+impl Place {
+    /// The device here in its default state, for a controller that leaves
+    /// addressing to software ([`set_address`]): at address zero, with the
+    /// control packet every device of its speed takes.
+    pub(crate) const fn default_target(&self) -> Target {
+        Target {
+            address: 0,
+            speed: self.speed,
+            max_packet: self.speed.default_max_packet(),
+            translator: self.translator,
+            slot: 0,
+            route: self.route,
+            root_port: self.root_port,
+        }
+    }
+}
+
+/// The rest a device is owed after `SET_ADDRESS`: two milliseconds by the
+/// specification, ten as Linux gives.
+pub(crate) const ADDRESS_RECOVERY: u64 = 10 * MILLISECOND;
+
+/// [`Host::assign`] for a controller that leaves addressing to software:
+/// `SET_ADDRESS`, the rest the device is owed after it, and `target`
+/// saying where it answers from now on.
+#[cfg(any(feature = "ehci", feature = "ohci", feature = "dwc2"))]
+pub(crate) fn set_address<H: Host>(
+    hc: &mut H,
+    target: &mut Target,
+    address: u8,
+    max_packet: u16,
+) -> Result<(), Error> {
+    let _ = hc.control(target, &Setup::set_address(address), Data::None)?;
+    hc.clock().sleep_nanos(ADDRESS_RECOVERY);
+    target.address = address;
+    target.max_packet = max_packet;
+    Ok(())
 }
 
 /// An endpoint a pipe is opened to.

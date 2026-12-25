@@ -22,6 +22,8 @@ use crate::ehci::AREA_BYTES;
 use crate::usb::Speed;
 use crate::{Clock, Dma, MILLISECOND, Registers};
 
+pub(super) mod area;
+pub(super) mod dwc2;
 pub(super) mod ftdi;
 pub(super) mod ohci;
 pub(super) mod xhci;
@@ -1412,6 +1414,15 @@ pub(super) fn sem_keyboard() -> Device {
         &[(1, "SEM"), (2, "USB Keyboard  ")],
     );
     keyboard.report_descriptors = vec![boot.to_vec(), MEDIA_KEYS.to_vec()];
+    keyboard
+}
+
+/// The SEM keyboard at `speed`, its control endpoint as large as that
+/// speed allows.
+pub(super) fn keyboard(speed: Speed) -> Device {
+    let mut keyboard = sem_keyboard();
+    keyboard.speed = speed;
+    keyboard.device_descriptor[7] = if speed == Speed::Low { 8 } else { 64 };
     keyboard
 }
 

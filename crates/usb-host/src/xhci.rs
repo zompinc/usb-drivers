@@ -58,8 +58,8 @@
 //! `SuperSpeed` hubs. A bulk transfer moves at most a page.
 
 use crate::host::{
-    CONTROL_BYTES, Chunk, Data, Endpoint, Error, Host, PIPE_BYTES, Packet, Place, RootPort,
-    RootReset, STREAM_BYTES, Target, Trouble,
+    ADDRESS_RECOVERY, CONTROL_BYTES, Chunk, Data, Endpoint, Error, Host, PIPE_BYTES, Packet, Place,
+    RootPort, RootReset, STREAM_BYTES, Target, Trouble,
 };
 use crate::usb::{Setup, Speed};
 use crate::{Clock, Dma, MILLISECOND, Parts, Registers};
@@ -360,9 +360,6 @@ const BULK_PATIENCE: u64 = 10_000 * MILLISECOND;
 const PORT_RESET_PATIENCE: u64 = 500 * MILLISECOND;
 /// The rest a device gets after its port reset: USB 2.0's `TRSTRCY`.
 const RESET_RECOVERY: u64 = 10 * MILLISECOND;
-/// The rest after the controller's `SET_ADDRESS`: two milliseconds by the
-/// specification, ten as Linux gives.
-const ADDRESS_RECOVERY: u64 = 10 * MILLISECOND;
 /// How long a port's power takes to settle when the controller switches it.
 const POWER_SETTLE: u64 = 20 * MILLISECOND;
 /// How often a wait looks.

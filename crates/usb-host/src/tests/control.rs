@@ -1,6 +1,6 @@
 //! What every controller refuses before a control transfer reaches the bus.
 
-use super::model::{self, ohci::Ohci, xhci::Xhci};
+use super::model::{self, dwc2::Dwc2, ohci::Ohci, xhci::Xhci};
 use crate::Parts;
 use crate::host::{Data, Error, Host, Target};
 use crate::usb::{DEVICE, Setup, Speed};
@@ -55,6 +55,15 @@ fn ehci_refuses_a_data_stage_against_its_setup() {
 fn ohci_refuses_a_data_stage_against_its_setup() {
     let shared = Ohci::new();
     let mut hc = crate::ohci::Controller::start(parts!(shared, model::ohci))
+        .map_err(|(error, _)| error)
+        .expect("the controller starts");
+    refuses_a_data_stage_against_its_setup(&mut hc);
+}
+
+#[test]
+fn dwc2_refuses_a_data_stage_against_its_setup() {
+    let shared = Dwc2::new();
+    let mut hc = crate::dwc2::Controller::start(parts!(shared, model::dwc2))
         .map_err(|(error, _)| error)
         .expect("the controller starts");
     refuses_a_data_stage_against_its_setup(&mut hc);

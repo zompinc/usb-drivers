@@ -63,7 +63,7 @@ jobs:
       # see it with fewer; check each feature on its own, and none.
       - name: Clippy, usb-host per feature
         run: |
-          for features in "" ehci ohci storage hid bus; do
+          for features in "" dwc2 ehci ohci storage hid bus; do
             echo "::group::features: '$features'"
             cargo clippy -p usb-host --no-default-features --features "$features" --locked -- -D warnings
             echo "::endgroup::"
@@ -75,10 +75,10 @@ jobs:
         run: |
           cargo doc --workspace --no-deps --locked
           cargo doc -p usb-host --no-deps --no-default-features --locked
-          cargo doc -p usb-host --no-deps --no-default-features --features ehci,ohci --locked
+          cargo doc -p usb-host --no-deps --no-default-features --features dwc2,ehci,ohci --locked
 
       - name: Build for bare-metal AArch64
         run: |
           cargo build --workspace --locked --target aarch64-unknown-none-softfloat
           cargo build -p usb-host --no-default-features --locked --target aarch64-unknown-none-softfloat
-          cargo build -p usb-host --no-default-features --features ehci,ohci --locked --target aarch64-unknown-none-softfloat
+          cargo build -p usb-host --no-default-features --features dwc2,ehci,ohci --locked --target aarch64-unknown-none-softfloat

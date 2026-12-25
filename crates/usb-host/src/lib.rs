@@ -25,6 +25,9 @@
 //!   polled, as a full-speed headset on the Orange Pi's host port needs;
 //! * [`xhci`]: that one -- the hand-over from firmware, its rings, device
 //!   slots, and control, interrupt, bulk and isochronous transfers;
+//! * `dwc2` (feature `dwc2`): Synopsys's USB 2.0 OTG controller as a host,
+//!   in its descriptor DMA mode -- control transfers and interrupt pipes,
+//!   with buffers the processor may cache;
 //! * `storage` (feature `storage`): a disk over the bulk-only transport;
 //! * [`uac`]: USB Audio Class 2.0 headsets -- their streams, read from
 //!   the configuration, the requests that set them going, and
@@ -64,6 +67,8 @@
 pub mod aoa;
 #[cfg(feature = "bus")]
 pub mod bus;
+#[cfg(feature = "dwc2")]
+pub mod dwc2;
 #[cfg(feature = "ehci")]
 pub mod ehci;
 #[cfg(feature = "hid")]
@@ -155,6 +160,26 @@ pub trait Dma {
     /// high: for a controller whose pointers are 64 bits.
     fn wide_address(&self, offset: usize) -> Option<u64> {
         self.device_address(offset).map(u64::from)
+    }
+    /// Make what the program wrote to the `len` bytes at `offset` visible
+    /// to the controller: where the processor caches the window, write the
+    /// cache lines over them back to memory. A window the controller sees
+    /// as the program does needs nothing, and nothing is the default.
+    ///
+    /// A driver that calls this (`dwc2`) flushes every write to a buffer
+    /// before the controller may read it, so no cache line is ever left
+    /// dirty for [`Dma::invalidate`] to drop; and keeps what both sides
+    /// write while running, its descriptors, in the part of the window it
+    /// says must not be cached.
+    fn flush(&self, offset: usize, len: usize) {
+        let _ = (offset, len);
+    }
+    /// Make what the controller wrote to the `len` bytes at `offset`
+    /// visible to the program: where the processor caches the window, drop
+    /// the cache lines over them, so the next read goes to memory. Called
+    /// after the controller says it wrote them, before they are read.
+    fn invalidate(&self, offset: usize, len: usize) {
+        let _ = (offset, len);
     }
     /// Order the accesses on either side of this. Every write before it
     /// reaches the controller before any write after it, to memory or to a
