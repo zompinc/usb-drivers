@@ -870,6 +870,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_audio_3_0_device_is_not_taken() {
+        // Every audio interface's protocol made IP_VERSION_03_00, on a
+        // card whose descriptors are otherwise 1.0's.
+        let mut bytes = SOUND_CARD;
+        let mut at = 0;
+        while let Some(&length) = bytes.get(at) {
+            if bytes[at + 1] == INTERFACE && bytes[at + 5] == AUDIO {
+                bytes[at + 7] = 0x30;
+            }
+            at += usize::from(length);
+        }
+        assert_eq!(Headset::parse(&bytes), None);
+    }
+
+    #[test]
     fn a_full_speed_frame_at_48_khz_is_48_frames() {
         let earpiece = Headset::parse(&SOUND_CARD)
             .and_then(|card| card.earpiece)
