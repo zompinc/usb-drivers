@@ -818,6 +818,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_1_0_synch_endpoint_is_not_a_microphone() {
+        // Asynchronous playback: the earpiece's data endpoint, then its
+        // synch endpoint, IN 0x81, refreshed every 32 ms.
+        let data = [9, 5, 0x05, 0x01, 0xc0, 0x00, 0x01, 0x00, 0x00];
+        let at = SOUND_CARD
+            .windows(data.len())
+            .position(|window| window == data)
+            .expect("the earpiece's endpoint")
+            + data.len()
+            + 7;
+        let mut bytes = SOUND_CARD[..at].to_vec();
+        bytes.extend_from_slice(&[9, 5, 0x81, 0x01, 3, 0, 1, 5, 0]);
+        bytes.extend_from_slice(&SOUND_CARD[at..]);
+        let card = Headset::parse(&bytes).expect("audio");
+        assert_eq!(card.microphone.map(|stream| stream.endpoint), Some(0x86));
+        assert_eq!(card.earpiece.map(|stream| stream.endpoint), Some(0x05));
+    }
+
+    #[test]
+    fn a_2_0_clock_source_0_is_no_clock() {
+        // The microphone's clock source and its terminal's clock made 0.
+        let mut bytes = patched(&[8, 0x24, 0x0a, 1], 3, 0);
+        let terminal = bytes
+            .windows(MICROPHONE_TERMINAL.len())
+            .position(|window| window == MICROPHONE_TERMINAL)
+            .expect("the terminal");
+        bytes[terminal + 8] = 0;
+        assert_eq!(microphone(&bytes), None);
+    }
+
+    #[test]
+    fn an_endpoint_0_or_with_reserved_bits_is_not_a_stream() {
+        assert_eq!(microphone(&patched(&MICROPHONE_ENDPOINT, 2, 0x80)), None);
+        assert_eq!(microphone(&patched(&MICROPHONE_ENDPOINT, 2, 0xf3)), None);
+    }
+
+    #[test]
     fn a_full_speed_frame_at_48_khz_is_48_frames() {
         let earpiece = Headset::parse(&SOUND_CARD)
             .and_then(|card| card.earpiece)
