@@ -10,6 +10,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "embassy-futures"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc2d050bdc5c21e0862a89256ed8029ae6c290a93aecefc73084b3002cdebb01"
+
+[[package]]
+name = "embassy-usb-driver"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "709b49b63e9d407dec4a3fb227d212f0469d885ecf0496fb7a2dc1dbbdd678c7"
+
+[[package]]
 name = "ferrix-errno"
 version = "0.1.0"
 
@@ -54,6 +66,15 @@ dependencies = [
 [[package]]
 name = "usb-function"
 version = "0.1.2"
+
+[[package]]
+name = "usb-function-embassy"
+version = "0.1.0"
+dependencies = [
+ "embassy-futures",
+ "embassy-usb-driver",
+ "usb-function",
+]
 
 [[package]]
 name = "usb-hand-back"
