@@ -12,7 +12,9 @@ use ferrix_linux_abi::input::{
 };
 use ferrix_native_abi::types::DEVICE_NOT_PCI;
 
-use super::model::{Memory, Regs, Shared, Time, dk_board, jetkvm};
+use super::model::{
+    Dock, Memory, Model, Regs, Shared, Time, dk_board, g502, hub, jetkvm, usb2514b,
+};
 use crate::bus::{Bus, Note, Output, Parent};
 use crate::hid::Kind;
 use crate::usb::Speed;
@@ -760,4 +762,97 @@ fn a_held_key_lets_go_only_when_a_report_leaves_it_out_and_watched_reports_come_
     send(&model, &mut bus, kvm, 1, &held);
     let _ = outputs(&mut bus);
     assert_eq!(bus.next_watched(), None);
+}
+
+/// The dock three hubs deep on the first root port.
+fn dock_board() -> (Shared, TestBus, Dock) {
+    let model = Model::new();
+    let dock = Dock::plug(&mut *model.borrow_mut(), 0);
+    let mut bus = started(&model);
+    bus.poll();
+    (model, bus, dock)
+}
+
+/// The functions that made events once the keyboard held the key with
+/// usage `usage` alone and the mouse moved.
+fn typed_and_moved(model: &Shared, bus: &mut TestBus, dock: Dock, usage: u8) -> Vec<usize> {
+    model
+        .borrow_mut()
+        .report(dock.keyboard, 1, &[0, 0, usage, 0, 0, 0, 0, 0]);
+    model
+        .borrow_mut()
+        .report(dock.mouse, 1, &[1, 0, 5, 0, 0, 0, 0, 0]);
+    frames(model, bus, 2);
+    let mut moved: Vec<usize> = outputs(bus)
+        .into_iter()
+        .filter_map(|got| match got {
+            Got::Events(function, _) => Some(function),
+            _ => None,
+        })
+        .collect();
+    moved.sort_unstable();
+    moved.dedup();
+    moved
+}
+
+fn no_violations(model: &Shared) {
+    let model = model.borrow();
+    assert!(model.violations.is_empty(), "{:?}", model.violations);
+}
+
+#[test]
+fn a_dock_three_hubs_deep_splits_to_the_nearest_high_speed_hub() {
+    let (model, mut bus, dock) = dock_board();
+    assert_eq!(attached(&outputs(&mut bus)).len(), 4);
+    assert_eq!(typed_and_moved(&model, &mut bus, dock, 4).len(), 2);
+    no_violations(&model);
+}
+
+#[test]
+fn unplugging_the_middle_hub_takes_what_is_behind_it_and_plugging_it_back_returns_it() {
+    let (model, mut bus, dock) = dock_board();
+    let _ = outputs(&mut bus);
+    let _ = std::iter::from_fn(|| bus.next_note()).count();
+    model.borrow_mut().unplug(dock.top, 3);
+    bus.poll();
+    let gone = outputs(&mut bus);
+    assert_eq!(gone.len(), 2, "the mouse's two functions: {gone:?}");
+    assert!(gone.iter().all(|got| matches!(got, Got::Detached(_))));
+    let said: Vec<Note> = std::iter::from_fn(|| bus.next_note()).collect();
+    assert_eq!(
+        said.iter()
+            .filter(|note| matches!(note, Note::Gone { .. }))
+            .count(),
+        3,
+        "both hubs and the mouse: {said:?}"
+    );
+    assert_eq!(
+        typed_and_moved(&model, &mut bus, dock, 4).len(),
+        1,
+        "the keyboard"
+    );
+
+    model.borrow_mut().plug(dock.top, 3, dock.via);
+    bus.poll();
+    assert_eq!(attached(&outputs(&mut bus)).len(), 2);
+    assert_eq!(typed_and_moved(&model, &mut bus, dock, 5).len(), 2);
+    no_violations(&model);
+}
+
+#[test]
+fn a_mouse_behind_a_full_speed_hub_splits_to_the_hub_above_it() {
+    let model = Model::new();
+    {
+        let mut m = model.borrow_mut();
+        let top = m.add(usb2514b());
+        let slow = m.add(hub(Speed::Full, 0x05E3, 0x0606, 0x0702));
+        let mouse = m.add(g502());
+        m.plug_root(0, top);
+        m.plug(top, 4, slow);
+        m.plug(slow, 2, mouse);
+    }
+    let mut bus = started(&model);
+    bus.poll();
+    assert_eq!(attached(&outputs(&mut bus)).len(), 2);
+    no_violations(&model);
 }
