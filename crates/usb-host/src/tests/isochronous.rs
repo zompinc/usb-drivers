@@ -884,6 +884,62 @@ fn dwc2_gets_the_pages_back_of_a_channel_that_halts_late() {
     assert!(again.is_ok(), "the pages came back: {again:?}");
 }
 
+/// The sound card plugged into the DWC2 model, enumerated, with `stalls`
+/// the requests it stalls.
+fn sound_card(stalls: &[(u8, u8)]) -> (Dwc2, Dwc2Hc, Earphones) {
+    let mut card = model::sound_card();
+    card.stall = stalls.to_vec();
+    let (bench, mut hc) = Dwc2::with(card);
+    let target = opened_at(&mut hc, Speed::Full);
+    let card = Earphones::enumerate(&mut hc, target, 1).expect("a card");
+    (bench, hc, card)
+}
+
+#[test]
+fn dwc2_plays_and_records_through_a_full_speed_audio_1_0_card() {
+    let (bench, mut hc, mut card) = sound_card(&[]);
+    assert_eq!(card.frames_each_interval(48_000), (48, 48));
+    let (microphone, earpiece) = card.open(&mut hc, 48_000).expect("open");
+    let device = bench.device();
+    assert_eq!(
+        requests_after_configuring(&device),
+        [
+            (0x22, 1, 0x0100, 0x0086),
+            (0x21, 1, 0x0100, 0x0500),
+            (0x22, 1, 0x0100, 0x0005),
+            (0x21, 1, 0x0100, 0x0600),
+            (0x01, 11, 1, 2),
+            (0x01, 11, 1, 1),
+        ]
+    );
+    let rate = vec![0x80, 0xBB, 0x00];
+    assert_eq!(
+        device.outputs,
+        [
+            (0x86, 0x0100, rate.clone()),
+            (5, 0x0100, vec![0]),
+            (0x05, 0x0100, rate),
+            (6, 0x0100, vec![0]),
+        ],
+        "both endpoints at 48 kHz in 3 bytes, both units unmuted"
+    );
+
+    for n in 0..8 {
+        assert!(hc.iso_write(earpiece, &packet(n, 192)));
+    }
+    milliseconds(&bench, &mut hc, 10);
+    assert!(!bench.traffic(0x05).received.is_empty(), "the card plays");
+    assert!(!read_all(&mut hc, microphone).is_empty(), "the card hears");
+    card.release(&mut hc);
+    no_violations(&bench);
+}
+
+#[test]
+fn an_audio_1_0_card_that_stalls_the_rate_runs_at_its_own() {
+    let (_, mut hc, mut card) = sound_card(&[(0x22, 1)]);
+    assert!(card.open(&mut hc, 48_000).is_ok());
+}
+
 #[test]
 fn dwc2_moves_a_full_speed_headset_s_packets_a_frame_each_way() {
     let (bench, mut hc) = Dwc2::with(model::ohci::headset());

@@ -917,6 +917,12 @@ impl Model {
                 dev.expect_output = Some(((index >> 8) as u8, value));
                 Vec::new()
             }
+            // An Audio 1.0 endpoint's `SET CUR`, to the endpoint in
+            // `wIndex`.
+            (0x22, 0x01) => {
+                dev.expect_output = Some((index as u8, value));
+                Vec::new()
+            }
             // `SET_INTERFACE`, which `setups` keeps.
             (0x01, 0x0B) => Vec::new(),
             // A camera's `GET_CUR` of its probe.
@@ -1264,6 +1270,19 @@ fn hid_configuration(interfaces: &[(u8, u8, u8, u16, &[u8])]) -> Vec<u8> {
     bytes[2] = total[0];
     bytes[3] = total[1];
     bytes
+}
+
+/// The full-speed Audio 1.0 sound card: playback on OUT 0x05, a 1 ms
+/// frame each, and its microphone on IN 0x86.
+pub(in crate::tests) fn sound_card() -> Device {
+    let mut descriptor = device_descriptor(0, 8, 0x1b3f, 0x2008, 0x0100);
+    descriptor[2..4].copy_from_slice(&[0x10, 0x01]);
+    device(
+        Speed::Full,
+        descriptor,
+        crate::uac::tests::SOUND_CARD.to_vec(),
+        &[(1, "Ferrix"), (2, "Model Sound Card")],
+    )
 }
 
 fn device(
