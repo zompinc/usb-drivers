@@ -74,7 +74,7 @@ const AUDIO: u8 = 1;
 const AUDIO_CONTROL: u8 = 1;
 const AUDIO_STREAMING: u8 = 2;
 /// The interface protocol of a 2.0 device's audio interfaces; a 1.0
-/// device's is 0.
+/// device's is 0, and one of any other release is not taken.
 const IP_VERSION_02_00: u8 = 0x20;
 /// Audio control descriptor subtypes (A.9), the same in both releases.
 const INPUT_TERMINAL: u8 = 2;
@@ -320,8 +320,10 @@ fn interface_of(d: &[u8; 16], length: usize) -> (u8, u8, u8, bool) {
     if length < 9 {
         return (0, 0, 0, false);
     }
-    let subclass = if d[5] == AUDIO { d[6] } else { 0 };
-    (d[2], d[3], subclass, d[7] != IP_VERSION_02_00)
+    // Release 1.0's protocol is 0, 2.0's 0x20; any other is not ours.
+    let ours = d[5] == AUDIO && matches!(d[7], 0 | IP_VERSION_02_00);
+    let subclass = if ours { d[6] } else { 0 };
+    (d[2], d[3], subclass, d[7] == 0)
 }
 
 /// An entity of the audio control interface that a stream's path goes
