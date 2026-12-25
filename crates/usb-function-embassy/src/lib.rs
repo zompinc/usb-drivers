@@ -66,7 +66,8 @@
 //! - `embassy-usb-synopsys-otg` 0.5 keeps an OUT packet it holds when its
 //!   endpoint is disabled. A packet the host sent while the endpoint's
 //!   buffer here was full, before a `SET_CONFIGURATION` or `SET_INTERFACE`,
-//!   is then read under the new setting. Only a bus reset drops it.
+//!   is then read under the new setting. Only a bus reset drops it. The
+//!   driver's fix, embassy-rs/embassy#7888, is merged and not yet released.
 
 #![no_std]
 
