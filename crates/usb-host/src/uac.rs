@@ -233,6 +233,9 @@ impl Headset {
         // format type, subslot and bits.
         let mut general = (0, 0);
         let mut format = (0, 0, 0);
+        // Endpoints of the setting seen: a 1.0 setting's data endpoint is
+        // its first, and one after it is a synch endpoint.
+        let mut endpoints = 0_u8;
         let mut at = 0;
         while let Some(&length) = bytes.get(at) {
             let length = usize::from(length);
@@ -249,6 +252,7 @@ impl Headset {
             match (d[1], interface.2) {
                 (INTERFACE, _) => {
                     interface = interface_of(&d, length);
+                    endpoints = 0;
                     general = (0, 0);
                     format = (0, 0, 0);
                     if interface.2 == AUDIO_CONTROL && control.is_none() {
@@ -275,7 +279,9 @@ impl Headset {
                     FORMAT_TYPE if !v1 && length >= 6 => format = (d[3], d[4], d[5]),
                     _ => {}
                 },
+                (ENDPOINT, AUDIO_STREAMING) if v1 && endpoints > 0 => {}
                 (ENDPOINT, AUDIO_STREAMING) => {
+                    endpoints = endpoints.saturating_add(1);
                     let entities = entities.get(..count).unwrap_or(&[]);
                     let found = Walked {
                         interface,
@@ -367,7 +373,12 @@ impl Walked {
     /// of 16-bit samples in two bytes, on a clock source that is there, at
     /// an interval USB allows.
     fn stream(&self, d: &[u8; 16], length: usize, entities: &[Entity]) -> Option<Stream> {
-        let data = length >= 7 && d[3] & 3 == ISOCHRONOUS && (d[3] >> 4) & 3 == USAGE_DATA;
+        // An endpoint other than 0, with no reserved bit of its address set.
+        let data = length >= 7
+            && d[2] & 0x0F != 0
+            && d[2] & 0x70 == 0
+            && d[3] & 3 == ISOCHRONOUS
+            && (d[3] >> 4) & 3 == USAGE_DATA;
         let (link, channels) = self.general;
         let (kind, subslot, bits) = self.format;
         let usable = kind == FORMAT_TYPE_I
@@ -404,6 +415,10 @@ fn clock_of(entities: &[Entity], terminal: u8) -> Option<u8> {
         .iter()
         .find(|e| e.id == terminal && matches!(e.subtype, INPUT_TERMINAL | OUTPUT_TERMINAL))?
         .clock;
+    // 0 names no entity, and is what a 1.0 stream's clock reads.
+    if clock == 0 {
+        return None;
+    }
     entities
         .iter()
         .any(|e| e.id == clock && e.subtype == CLOCK_SOURCE)
