@@ -111,8 +111,6 @@ const AHB_INTERRUPTS: u32 = 1 << 0;
 
 /// `GUSBCFG`: the full-speed PHY rather than the high-speed one.
 const USB_PHY_SELECT: u32 = 1 << 6;
-const USB_ULPI: u32 = 1 << 4;
-const USB_PHY_16: u32 = 1 << 3;
 const USB_FORCE_HOST: u32 = 1 << 29;
 const USB_FORCE_DEVICE: u32 = 1 << 30;
 
@@ -131,6 +129,8 @@ const INT_CHANNEL: u32 = 1 << 25;
 /// `GINTSTS`'s write-one-to-clear bits.
 const INT_ACKNOWLEDGE: u32 = 0xF030_FC0A;
 
+/// `HFIR` for the full-speed PHY: 48 MHz clocks in a 1 ms frame, less one.
+const FULL_SPEED_PHY_FRAME: u32 = 48_000 - 1;
 /// `HCFG`: the full- and low-speed PHY clock is 48 MHz.
 const HCFG_CLOCK_48: u32 = 1;
 const HCFG_CLOCK_MASK: u32 = 3;
@@ -580,27 +580,14 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             1 => Speed::Full,
             _ => Speed::Low,
         };
-        self.write(HFIR, self.frame_interval(speed));
-        RootReset::Ready(speed)
-    }
-
-    /// PHY clocks a (micro)frame, less one, as Linux works it out: a
-    /// 16-bit UTMI+ PHY runs at 30 MHz, an 8-bit one or a ULPI PHY at 60,
-    /// and the full-speed PHY at 48.
-    fn frame_interval(&self, speed: Speed) -> u32 {
-        let usb = self.read(GUSBCFG);
-        let megahertz = if usb & USB_PHY_SELECT != 0 {
-            48
-        } else if usb & (USB_ULPI | USB_PHY_16) == USB_PHY_16 {
-            30
-        } else {
-            60
-        };
-        if speed == Speed::High {
-            125 * megahertz - 1
-        } else {
-            1000 * megahertz - 1
+        // The core loads the frame interval for the speed it found. Only
+        // the full-speed PHY's, at the 48 MHz chosen in `HCFG`, is written:
+        // a UTMI PHY's clock changes with the speed (on the ESP32-P4, 30 MHz
+        // at high speed and 60 at full and low), and the core knows it.
+        if self.read(GUSBCFG) & USB_PHY_SELECT != 0 {
+            self.write(HFIR, FULL_SPEED_PHY_FRAME);
         }
+        RootReset::Ready(speed)
     }
 
     // -----------------------------------------------------------------------
