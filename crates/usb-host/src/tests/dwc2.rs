@@ -147,9 +147,11 @@ fn too_little_memory_is_refused() {
 #[test]
 fn a_root_port_reset_finds_a_device_of_each_speed_with_its_frame_interval() {
     let devices = [
-        (keyboard(Speed::High), Speed::High, 125 * 30 - 1),
-        (keyboard(Speed::Full), Speed::Full, 1000 * 30 - 1),
-        (sem_keyboard(), Speed::Low, 1000 * 30 - 1),
+        // What the core loaded: a UTMI PHY runs at 60 MHz at full and
+        // low speed, though at 30 MHz at high speed.
+        (keyboard(Speed::High), Speed::High, 3750),
+        (keyboard(Speed::Full), Speed::Full, 60_000),
+        (sem_keyboard(), Speed::Low, 60_000),
     ];
     for (device, speed, interval) in devices {
         let model = Dwc2::new();

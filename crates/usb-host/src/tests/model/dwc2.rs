@@ -402,6 +402,15 @@ impl Dwc2 {
                     self.world.devices[child].address = 0;
                     self.port.enabled = true;
                     self.port.enable_change = true;
+                    // The frame interval the core loads for the speed found,
+                    // in UTMI PHY clocks: as the ESP32-P4's read for a
+                    // low-speed device (60 MHz, 1 ms), and 30 MHz for 125 us
+                    // at high speed.
+                    self.hfir = if self.world.devices[child].speed == Speed::High {
+                        3750
+                    } else {
+                        60_000
+                    };
                 }
             }
             _ => {}
