@@ -8,6 +8,9 @@
 //! high-speed device, in each microframe its scheduling bits name -- and a
 //! device with nothing to say NAKs, leaving the descriptor active. A
 //! channel halts after the descriptor that ends its list, or on an error.
+//! An isochronous channel takes, in each of those (micro)frames, the
+//! descriptor the (micro)frame number picks from its list, and passes over
+//! one not active; it never halts on its own.
 //!
 //! What it checks as it goes, and records in [`Dwc2::violations`], is what
 //! a real core would silently get wrong:
@@ -21,6 +24,10 @@
 //!   packets, a status stage the wrong way, and a data toggle the device
 //!   does not expect;
 //! * a full- or low-speed device reached through a hub, which needs a split;
+//! * an isochronous list not of 256 descriptors (64 at full speed), a
+//!   high-speed one not 2048-byte aligned, a descriptor made active less
+//!   than two microframes (a frame at full speed) before its own, and one
+//!   asking for more than the endpoint's interval carries;
 //! * the FIFOs set larger than the core's;
 //! * and the cache: the buffers past `DESCRIPTOR_BYTES` are cached in 64-byte
 //!   lines, so the controller reading a line the driver wrote and did not
@@ -37,7 +44,7 @@ use std::vec::Vec;
 
 use super::area::{Area, Transfer, Walked};
 pub(in crate::tests) use super::area::{Memory, Regs, Time};
-use super::{Device, Model};
+use super::{Device, IsoTraffic, Model};
 use crate::MILLISECOND;
 use crate::dwc2::{AREA_BYTES, DESCRIPTOR_BYTES};
 use crate::usb::Speed;
@@ -57,6 +64,7 @@ const FIFO_DEPTH: u32 = 0x380;
 
 const INT_HALTED: u32 = 1 << 1;
 const INT_STALL: u32 = 1 << 3;
+const INT_BABBLE: u32 = 1 << 8;
 const INT_TRANSACTION: u32 = 1 << 7;
 const INT_COMPLETE: u32 = 1 << 0;
 const INT_NO_DESCRIPTOR: u32 = 1 << 11;
@@ -132,6 +140,24 @@ pub(in crate::tests) struct Dwc2 {
     pub(in crate::tests) stall_next: u32,
     /// A wedged core: its channels neither move nor halt.
     pub(in crate::tests) wedged: bool,
+    /// Isochronous packets moved, by device and endpoint address.
+    pub(in crate::tests) iso: BTreeMap<(usize, u8), IsoTraffic>,
+    /// Bytes each isochronous IN packet comes short by.
+    pub(in crate::tests) iso_short: usize,
+    /// `HFNUM` reads that come out ahead, at most one a microframe and only
+    /// in microframes 0 and 4 of a frame, as the ESP32-P4's core does now
+    /// and then: by three, two past the descriptor the core is at, which
+    /// here (where a microframe's descriptor moves as it starts) is the
+    /// next one. And the microframe of the last.
+    pub(in crate::tests) hfnum_jumps: core::cell::Cell<usize>,
+    jumped_at: core::cell::Cell<u64>,
+    /// Halt on this many of the next active isochronous descriptors with
+    /// babble, leaving them active, as a core does for a device that sends
+    /// past its packet.
+    pub(in crate::tests) iso_babble: usize,
+    /// Pass over this many of the next active isochronous descriptors, as a
+    /// core too busy for them: they stay active.
+    pub(in crate::tests) iso_skip: usize,
 }
 
 pub(in crate::tests) type Shared = Rc<RefCell<Dwc2>>;
@@ -141,7 +167,7 @@ impl Dwc2 {
         let world = Rc::try_unwrap(Model::new())
             .expect("the only reference")
             .into_inner();
-        let pages = Area::scattered(0x4800_0000, PAGES, 3, 1);
+        let pages = Area::scattered(0x4800_0000, PAGES, 7, 1);
         Rc::new(RefCell::new(Dwc2 {
             world,
             area: Area::new(AREA_BYTES, pages, DESCRIPTOR_BYTES),
@@ -169,6 +195,12 @@ impl Dwc2 {
             transfers: 0,
             stall_next: 0,
             wedged: false,
+            iso: BTreeMap::new(),
+            iso_short: 0,
+            iso_babble: 0,
+            hfnum_jumps: core::cell::Cell::new(0),
+            jumped_at: core::cell::Cell::new(u64::MAX),
+            iso_skip: 0,
         }))
     }
 
@@ -212,6 +244,11 @@ impl Dwc2 {
     /// Whether channel `channel` runs.
     pub(in crate::tests) fn running(&self, channel: usize) -> bool {
         self.channels[channel].running
+    }
+
+    /// Channel `channel`'s `HCINT`.
+    pub(in crate::tests) fn interrupts(&self, channel: usize) -> u32 {
+        self.channels[channel].interrupts
     }
 
     fn violation(&mut self, text: String) {
@@ -298,6 +335,16 @@ impl Dwc2 {
         } else {
             self.microframes / 8
         };
+        let jumps = self.hfnum_jumps.get();
+        if self.high_speed()
+            && jumps > 0
+            && self.microframes.is_multiple_of(4)
+            && self.jumped_at.get() != self.microframes
+        {
+            self.hfnum_jumps.set(jumps - 1);
+            self.jumped_at.set(self.microframes);
+            return ((count + 3) & 0x3FFF) as u32;
+        }
         (count & 0x3FFF) as u32
     }
 
@@ -447,6 +494,8 @@ impl Dwc2 {
         }
         self.channels[n].character = value & !(3 << 30);
         if enable {
+            // What was put out while it was halted, before it runs again.
+            self.check_deactivated();
             self.start(n);
         }
     }
@@ -499,12 +548,14 @@ impl Dwc2 {
         while (self.microframes + 1) * MICROFRAME <= until {
             self.microframes += 1;
             self.world.now = self.microframes * MICROFRAME;
+            self.area.now = self.microframes;
             self.run_microframe();
         }
         self.world.now = until;
     }
 
     fn run_microframe(&mut self) {
+        self.check_deactivated();
         if self.wedged {
             return;
         }
@@ -523,6 +574,16 @@ impl Dwc2 {
                 self.halt(n, 0);
             }
         }
+        if self.microframes % 8 == 7 {
+            let last = if self.high_speed() {
+                self.microframes
+            } else {
+                self.microframes / 8
+            };
+            for traffic in self.iso.values_mut() {
+                traffic.end(last);
+            }
+        }
     }
 
     fn run_periodic(&mut self) {
@@ -536,13 +597,13 @@ impl Dwc2 {
         for n in 0..CHANNELS {
             let channel = self.channels[n];
             let scheduled = !high || channel.size & (1 << microframe) != 0;
-            if entry & (1 << n) != 0
-                && channel.running
-                && !channel.halting
-                && (channel.character >> 18) & 3 == 3
-                && scheduled
-            {
-                self.run_interrupt(n);
+            if entry & (1 << n) == 0 || !channel.running || channel.halting || !scheduled {
+                continue;
+            }
+            match (channel.character >> 18) & 3 {
+                1 => self.run_iso(n),
+                3 => self.run_interrupt(n),
+                _ => {}
             }
         }
     }
@@ -582,6 +643,47 @@ impl Dwc2 {
             self.halt(n, INT_COMPLETE);
         } else {
             self.channels[n].index += 1;
+        }
+    }
+
+    /// The buffer of channel `n`'s isochronous descriptor at `at`, checked
+    /// to start a 128-byte line: the largest a cache may have.
+    fn iso_buffer(&mut self, n: usize, at: u32) -> u32 {
+        let buffer = self.area.read32(at + 4);
+        if !buffer.is_multiple_of(128) {
+            self.violation(format!(
+                "channel {n}: an isochronous buffer at {buffer:#x}, not on a 128-byte line"
+            ));
+        }
+        buffer
+    }
+
+    /// The isochronous descriptors the driver put out since the last
+    /// microframe: none the core may be reading then, in the (micro)frame
+    /// it was in or the next.
+    fn check_deactivated(&mut self) {
+        let high = self.high_speed();
+        for (offset, when) in core::mem::take(&mut self.area.deactivated) {
+            for n in 0..CHANNELS {
+                let channel = self.channels[n];
+                if !channel.running || (channel.character >> 18) & 3 != 1 {
+                    continue;
+                }
+                let list = u64::from((channel.size >> 8) & 0xFF) + 1;
+                let start = self.area.offset(channel.dma);
+                let Some(index) = offset.checked_sub(start).map(|at| at as u64 / 8) else {
+                    continue;
+                };
+                if index >= list {
+                    continue;
+                }
+                let count = if high { when } else { when / 8 };
+                if index == count % list || index == (count + 1) % list {
+                    self.violation(format!(
+                        "channel {n}: descriptor {index} put out while the core may read it"
+                    ));
+                }
+            }
         }
     }
 
@@ -698,6 +800,107 @@ impl Dwc2 {
                 .end_control(device, transfer, inward, moved, &mut self.violations);
             self.retire(n, at, status, asked, false);
         }
+    }
+
+    /// The transactions of an isochronous channel's (micro)frame, if its
+    /// descriptor for it is active.
+    fn run_iso(&mut self, n: usize) {
+        let channel = self.channels[n];
+        let high = self.high_speed();
+        let list = u64::from((channel.size >> 8) & 0xFF) + 1;
+        let wanted = if high { 256 } else { 64 };
+        if list != wanted {
+            self.violation(format!("channel {n}: an isochronous list of {list}"));
+        }
+        if high && channel.dma & 0x7FF != 0 {
+            self.violation(format!("channel {n}: a list not 2048-byte aligned"));
+        }
+        let count = if high {
+            self.microframes
+        } else {
+            self.microframes / 8
+        };
+        let at = channel.dma + (count % list) as u32 * 8;
+        let status = self.area.read32(at);
+        if status & DESC_ACTIVE == 0 {
+            return;
+        }
+        if self.iso_skip > 0 {
+            self.iso_skip -= 1;
+            return;
+        }
+        if self.iso_babble > 0 {
+            self.iso_babble -= 1;
+            self.halt(n, INT_BABBLE);
+            return;
+        }
+        let ahead = if high { 2 } else { 8 };
+        let offset = self.area.offset(at);
+        if !self.area.ordered(offset + 4, offset) {
+            self.violation(format!(
+                "channel {n}: a descriptor made active with no barrier after its address"
+            ));
+        }
+        if let Some(&made) = self.area.activated.get(&offset)
+            && made + ahead > self.microframes
+        {
+            self.violation(format!(
+                "channel {n}: a descriptor made active in microframe {made} for {}",
+                self.microframes
+            ));
+        }
+        let asked = (status & 0xFFF) as usize;
+        let buffer = self.iso_buffer(n, at);
+        let packet = self.packet(n);
+        let transactions = ((channel.character >> 20) & 3) as usize;
+        let inward = self.inward(n);
+        let endpoint = ((channel.character >> 11) & 0xF) as u8 | if inward { 0x80 } else { 0 };
+        let Some(device) = self.device_of(n) else {
+            self.area.write32(at, (status & !DESC_ACTIVE) | DESC_ERROR);
+            self.area.finish(at);
+            return;
+        };
+        let declared = self.world.iso_sizes(device, endpoint);
+        if !declared
+            .iter()
+            .any(|&size| size & 0x7FF == packet && (size >> 11) + 1 == transactions)
+        {
+            self.violation(format!(
+                "channel {n}: endpoint {endpoint:#x} as {packet} x {transactions}, declared {declared:?}"
+            ));
+        }
+        if asked == 0 || asked > packet * transactions {
+            self.violation(format!(
+                "channel {n}: an isochronous descriptor of {asked} bytes"
+            ));
+        }
+        let traffic = self.iso.entry((device, endpoint)).or_default();
+        traffic.moved(count);
+        let sent = traffic.sent;
+        let left = if inward {
+            traffic.sent += 1;
+            let bytes = match self.world.devices[device].video.as_mut() {
+                Some(video) => video.packet(asked),
+                None => (0..asked).map(|i| ((sent + i) % 251) as u8).collect(),
+            };
+            let moved = bytes.len().min(asked.saturating_sub(self.iso_short));
+            self.area
+                .write_buffer(buffer, &bytes[..moved], &mut self.violations);
+            asked - moved
+        } else {
+            let bytes = self.area.read_buffer(buffer, asked, &mut self.violations);
+            self.iso
+                .entry((device, endpoint))
+                .or_default()
+                .received
+                .push(bytes);
+            0
+        };
+        self.area.write32(
+            at,
+            (status & !(DESC_ACTIVE | 0xFFF | (3 << 28))) | left as u32,
+        );
+        self.area.finish(at);
     }
 
     /// One transaction of an interrupt channel's current descriptor.

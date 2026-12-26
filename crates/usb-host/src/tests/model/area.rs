@@ -5,6 +5,7 @@
 //! and a control transfer's stages as a device sees them.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::format;
 use std::rc::Rc;
 use std::string::String;
@@ -31,6 +32,18 @@ pub(in crate::tests) struct Area {
     /// wrote that the driver did not invalidate.
     dirty: Vec<bool>,
     stale: Vec<bool>,
+    /// The time, in the model's own units, and when the driver last wrote
+    /// each word with its top bit set: a descriptor made active.
+    pub(in crate::tests) now: u64,
+    pub(in crate::tests) activated: BTreeMap<usize, u64>,
+    /// Words the driver wrote with their top bit cleared that had it set,
+    /// and when: a descriptor put out.
+    pub(in crate::tests) deactivated: Vec<(usize, u64)>,
+    /// The driver's barriers so far, and how many there had been when it
+    /// last wrote each word: two words written with none between them may
+    /// reach memory in either order.
+    barriers: u64,
+    epochs: BTreeMap<usize, u64>,
 }
 
 impl Area {
@@ -44,6 +57,11 @@ impl Area {
             cached_from,
             dirty: vec![false; lines],
             stale: vec![false; lines],
+            now: 0,
+            activated: BTreeMap::new(),
+            deactivated: Vec::new(),
+            barriers: 0,
+            epochs: BTreeMap::new(),
         }
     }
 
@@ -52,9 +70,23 @@ impl Area {
     /// with the count puts no two pages at one address.
     pub(in crate::tests) fn scattered(base: u32, count: usize, step: u32, first: u32) -> Vec<u32> {
         let count = count as u32;
+        let (mut a, mut b) = (step, count);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        assert_eq!(a, 1, "a step of {step} shares a factor with {count} pages");
         (0..count)
             .map(|page| base + ((page * step + first) % count) * 0x1000)
             .collect()
+    }
+
+    /// Whether the driver wrote the words at offsets `first` and `then`
+    /// with a barrier between them, or did not write them both.
+    pub(in crate::tests) fn ordered(&self, first: usize, then: usize) -> bool {
+        match (self.epochs.get(&first), self.epochs.get(&then)) {
+            (Some(first), Some(then)) => first < then,
+            _ => true,
+        }
     }
 
     pub(in crate::tests) fn offset(&self, address: u32) -> usize {
@@ -247,7 +279,22 @@ impl<M: Walked> Dma for Memory<M> {
         let mut model = self.0.borrow_mut();
         let (area, violations) = model.area_mut();
         area.driver(offset, 4, true, violations);
+        let was = u32::from_le_bytes(
+            area.memory[offset..offset + 4]
+                .try_into()
+                .expect("four bytes"),
+        );
         area.memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        if was & (1 << 31) != 0 && value & (1 << 31) == 0 {
+            let now = area.now;
+            area.deactivated.push((offset, now));
+        }
+        let barriers = area.barriers;
+        let _ = area.epochs.insert(offset, barriers);
+        if value & (1 << 31) != 0 {
+            let now = area.now;
+            let _ = area.activated.insert(offset, now);
+        }
     }
     fn read8(&self, offset: usize) -> u8 {
         let mut model = self.0.borrow_mut();
@@ -286,7 +333,10 @@ impl<M: Walked> Dma for Memory<M> {
         }
     }
     fn barrier(&self) {
-        self.0.borrow_mut().area_mut().0.fence.barrier();
+        let mut model = self.0.borrow_mut();
+        let area = model.area_mut().0;
+        area.fence.barrier();
+        area.barriers += 1;
     }
 }
 

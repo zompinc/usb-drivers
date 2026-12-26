@@ -63,6 +63,97 @@ impl<const N: usize> Held<N> {
     }
 }
 
+/// What an isochronous endpoint has queued on the controller, oldest
+/// first, as each controller keeps a packet (`Q`); how many it may queue;
+/// and the intervals it lost.
+#[cfg(any(feature = "ehci", feature = "dwc2"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Stream<Q, const N: usize> {
+    pub(crate) inward: bool,
+    /// Packets that may be queued at once, at most `N`.
+    capacity: usize,
+    packets: [Q; N],
+    oldest: usize,
+    len: usize,
+    missed: u32,
+}
+
+#[cfg(any(feature = "ehci", feature = "dwc2"))]
+impl<Q: Copy + Default, const N: usize> Stream<Q, N> {
+    pub(crate) fn new(inward: bool, capacity: usize) -> Self {
+        Self {
+            inward,
+            capacity: capacity.min(N),
+            packets: [Q::default(); N],
+            oldest: 0,
+            len: 0,
+            missed: 0,
+        }
+    }
+
+    /// Packets queued.
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cfg(feature = "dwc2")]
+    pub(crate) const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Whether another packet may be queued.
+    pub(crate) const fn has_room(&self) -> bool {
+        self.len < self.capacity
+    }
+
+    /// The oldest packet queued.
+    pub(crate) fn oldest(&self) -> Option<Q> {
+        if self.len == 0 {
+            return None;
+        }
+        self.packets.get(self.oldest).copied()
+    }
+
+    /// The oldest packet, no longer queued.
+    pub(crate) const fn pop(&mut self) {
+        if self.len > 0 {
+            self.oldest = (self.oldest + 1) % N;
+            self.len -= 1;
+        }
+    }
+
+    /// Queue `packet` after the newest.
+    pub(crate) fn push(&mut self, packet: Q) {
+        if let Some(place) = self.packets.get_mut((self.oldest + self.len) % N) {
+            *place = packet;
+            self.len += 1;
+        }
+    }
+
+    /// One interval lost.
+    pub(crate) const fn miss(&mut self) {
+        self.missed = self.missed.saturating_add(1);
+    }
+
+    pub(crate) const fn missed(&self) -> u32 {
+        self.missed
+    }
+
+    /// How many packets an OUT endpoint may still queue; none for IN.
+    pub(crate) const fn room(&self) -> usize {
+        if self.inward {
+            0
+        } else {
+            self.capacity.saturating_sub(self.len)
+        }
+    }
+
+    /// Packets an OUT endpoint has queued and not sent; none for IN.
+    pub(crate) const fn queued_out(&self) -> usize {
+        if self.inward { 0 } else { self.len }
+    }
+}
+
 /// Which of `32 * WORDS` buffers are in use, a bit each, so a buffer is
 /// never in two places.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,7 +199,7 @@ impl<const WORDS: usize> Buffers<WORDS> {
     }
 }
 
-#[cfg(any(feature = "ohci", feature = "ehci"))]
+#[cfg(any(feature = "ohci", feature = "ehci", feature = "dwc2"))]
 /// When an endpoint's packets are due, in the (micro)frames of a
 /// controller's counter, which comes round every `2^bits` of them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -120,7 +211,7 @@ pub(crate) struct Schedule {
     next: Option<u32>,
 }
 
-#[cfg(any(feature = "ohci", feature = "ehci"))]
+#[cfg(any(feature = "ohci", feature = "ehci", feature = "dwc2"))]
 impl Schedule {
     /// A packet every `step` (micro)frames. The packets an endpoint may
     /// queue must span less than half the counter, or one due far ahead
@@ -157,7 +248,7 @@ impl Schedule {
 
     /// For a queue that ran dry: forget the (micro)frame due once
     /// `soonest` is past it, and say whether it was.
-    #[cfg(feature = "ehci")]
+    #[cfg(any(feature = "ehci", feature = "dwc2"))]
     pub(crate) fn lapse(&mut self, soonest: u32) -> bool {
         let soonest = soonest & self.mask;
         let lapsed = self
@@ -168,6 +259,17 @@ impl Schedule {
         }
         lapsed
     }
+}
+
+/// Whether (micro)frame `at` went by at least `by` of them ago, on a
+/// counter that comes round at `mask + 1`, when nothing is ever queued
+/// more than `furthest` ahead: one that far ahead or less is to come,
+/// and one further is left from before the counter came round.
+#[cfg(any(feature = "ehci", feature = "dwc2"))]
+pub(crate) const fn gone_by(now: u32, at: u32, by: u32, mask: u32, furthest: u32) -> bool {
+    let ahead = at.wrapping_sub(now) & mask;
+    let behind = now.wrapping_sub(at) & mask;
+    behind >= by && !(ahead > 0 && ahead <= furthest)
 }
 
 #[cfg(test)]

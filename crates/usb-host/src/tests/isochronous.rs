@@ -1,6 +1,6 @@
-//! Isochronous endpoints on the xHCI and EHCI models: a headset's
+//! Isochronous endpoints on the xHCI, EHCI and DWC2 models: a headset's
 //! microphone and earpiece, a packet each microframe each way. Every test
-//! runs on both.
+//! runs on each.
 
 use std::string::String;
 use std::vec;
@@ -33,6 +33,8 @@ trait Bench: Sized {
     const LEAD: usize;
     /// The model and the controller, started.
     fn start() -> (Self, Self::Hc);
+    /// The model with `device` on root port 0, and the controller started.
+    fn with(device: model::Device) -> (Self, Self::Hc);
     fn sleep(&self, nanos: u64);
     fn traffic(&self, endpoint: u8) -> IsoTraffic;
     fn set_short(&self, bytes: usize);
@@ -45,7 +47,7 @@ struct Xhci(model::xhci::Shared);
 
 impl Xhci {
     /// The model with `device` on root port 0, and the controller started.
-    fn with(device: model::Device) -> (Self, <Self as Bench>::Hc) {
+    fn started(device: model::Device) -> (Self, <Self as Bench>::Hc) {
         let shared = model::xhci::Xhci::new();
         let device = shared.borrow_mut().add(device);
         shared.borrow_mut().plug_root(0, device);
@@ -61,6 +63,10 @@ impl Xhci {
 }
 
 impl Bench for Xhci {
+    fn with(device: model::Device) -> (Self, Self::Hc) {
+        Self::started(device)
+    }
+
     type Hc = crate::xhci::Controller<model::xhci::Regs, model::xhci::Memory, model::xhci::Time>;
     const LEAD: usize = 1;
 
@@ -93,7 +99,7 @@ struct Ehci(model::Shared);
 
 impl Ehci {
     /// The model with `device` on root port 0, and the controller started.
-    fn with(device: model::Device) -> (Self, <Self as Bench>::Hc) {
+    fn started(device: model::Device) -> (Self, <Self as Bench>::Hc) {
         let shared = model::Model::new();
         let device = shared.borrow_mut().add(device);
         shared.borrow_mut().plug_root(0, device);
@@ -109,6 +115,10 @@ impl Ehci {
 }
 
 impl Bench for Ehci {
+    fn with(device: model::Device) -> (Self, Self::Hc) {
+        Self::started(device)
+    }
+
     type Hc = crate::ehci::Controller<model::Regs, model::Memory, model::Time>;
     /// The model's threshold of two microframes, a frame, and up to a
     /// frame more for where in its frame the controller is.
@@ -259,6 +269,30 @@ fn an_earpiece_that_runs_dry_waits_for_its_next_packet<B: Bench>() {
     let got = received(&bench);
     assert_eq!(got.len(), 12, "and went on with the next");
     assert!(got.iter().enumerate().all(|(n, p)| *p == packet(n, 24)));
+    no_violations(&bench);
+}
+
+fn a_writer_that_fills_the_queue_finds_room_after_each_service<B: Bench>() {
+    // As a program that writes while there is room, then services.
+    let (bench, mut hc, target) = board::<B>();
+    let earpiece = hc.open_iso(&target, &EARPIECE, false).expect("OUT");
+    let mut sent = 0;
+    for _ in 0..100 {
+        while hc.iso_room(earpiece) > 0 {
+            assert!(hc.iso_write(earpiece, &packet(sent, 24)), "room, so taken");
+            sent += 1;
+        }
+        milliseconds(&bench, &mut hc, 1);
+    }
+    let got = received(&bench);
+    // All but the last millisecond or so, which may still be queued.
+    assert!(
+        got.len() >= 98 * 8,
+        "a packet each microframe: {}",
+        got.len()
+    );
+    assert!(got.iter().enumerate().all(|(n, p)| *p == packet(n, 24)));
+    assert!(hc.iso_missed(earpiece) <= 1, "{}", hc.iso_missed(earpiece));
     no_violations(&bench);
 }
 
@@ -458,6 +492,73 @@ fn packets_too_large_or_the_wrong_way_are_refused<B: Bench>() {
     no_violations(&bench);
 }
 
+struct Dwc2(model::dwc2::Shared);
+
+type Dwc2Hc = crate::dwc2::Controller<
+    model::dwc2::Regs<model::dwc2::Dwc2>,
+    model::dwc2::Memory<model::dwc2::Dwc2>,
+    model::dwc2::Time<model::dwc2::Dwc2>,
+>;
+
+impl Dwc2 {
+    /// The model with `device` on its root port, and the controller
+    /// started.
+    fn started(device: model::Device) -> (Self, Dwc2Hc) {
+        Self::with_memory(device, crate::dwc2::AREA_BYTES)
+    }
+
+    /// As [`Dwc2::started`], with `bytes` of memory.
+    fn with_memory(device: model::Device, bytes: usize) -> (Self, Dwc2Hc) {
+        let shared = model::dwc2::Dwc2::new();
+        shared.borrow_mut().area.memory.truncate(bytes);
+        let device = shared.borrow_mut().add(device);
+        shared.borrow_mut().plug(device);
+        let hc = crate::dwc2::Controller::start(Parts {
+            registers: model::dwc2::Regs(shared.clone()),
+            memory: model::dwc2::Memory(shared.clone()),
+            clock: model::dwc2::Time(shared.clone()),
+        })
+        .map_err(|(error, _)| error)
+        .expect("the controller starts");
+        (Self(shared), hc)
+    }
+}
+
+impl Bench for Dwc2 {
+    fn with(device: model::Device) -> (Self, Self::Hc) {
+        Self::started(device)
+    }
+
+    type Hc = Dwc2Hc;
+    /// Four microframes ahead of the one it is in, and the one it is in.
+    const LEAD: usize = 5;
+
+    fn start() -> (Self, Self::Hc) {
+        Self::with(headset())
+    }
+
+    fn sleep(&self, nanos: u64) {
+        model::dwc2::Time(self.0.clone()).sleep_nanos(nanos);
+    }
+
+    fn traffic(&self, endpoint: u8) -> IsoTraffic {
+        let model = self.0.borrow();
+        model.iso.get(&(0, endpoint)).cloned().unwrap_or_default()
+    }
+
+    fn set_short(&self, bytes: usize) {
+        self.0.borrow_mut().iso_short = bytes;
+    }
+
+    fn violations(&self) -> Vec<String> {
+        self.0.borrow().violations.clone()
+    }
+
+    fn device(&self) -> model::Device {
+        self.0.borrow().world.devices[0].clone()
+    }
+}
+
 /// Every test above, as a test on one controller.
 /// The model with the headset on root port 0, and the controller with it
 /// opened there, not yet addressed.
@@ -582,6 +683,11 @@ macro_rules! on {
             }
 
             #[test]
+            fn a_writer_that_fills_the_queue_finds_room_after_each_service() {
+                super::a_writer_that_fills_the_queue_finds_room_after_each_service::<$bench>();
+            }
+
+            #[test]
             fn both_streams_ride_out_10_ms_without_the_processor() {
                 super::both_streams_ride_out_10_ms_without_the_processor::<$bench>();
             }
@@ -632,6 +738,7 @@ macro_rules! on {
 
 on!(xhci, Xhci);
 on!(ehci, Ehci);
+on!(dwc2, Dwc2);
 
 #[test]
 fn ehci_refuses_a_full_speed_isochronous_endpoint() {
@@ -665,6 +772,251 @@ fn ehci_counts_packets_the_controller_missed_and_never_moves_them_late() {
 }
 
 #[test]
+fn dwc2_counts_packets_the_controller_missed_and_never_moves_them_late() {
+    let (bench, mut hc, target) = board::<Dwc2>();
+    let microphone = hc.open_iso(&target, &MICROPHONE, true).expect("IN");
+    milliseconds(&bench, &mut hc, 4);
+    bench.0.borrow_mut().iso_skip = 3;
+    let mut heard = read_all(&mut hc, microphone);
+    // Past a few rounds of the list, where one left active would move.
+    for _ in 0..200 {
+        milliseconds(&bench, &mut hc, 1);
+        heard.extend(read_all(&mut hc, microphone));
+    }
+    assert_eq!(hc.iso_missed(microphone), 3, "the three missed");
+    assert_eq!(heard.len(), bench.traffic(0x83).sent, "every one that came");
+    assert!(
+        heard.iter().enumerate().all(|(n, p)| *p == packet(n, 24)),
+        "in order, none twice"
+    );
+    no_violations(&bench);
+}
+
+#[test]
+fn dwc2_never_puts_out_a_descriptor_the_core_may_be_reading() {
+    // A descriptor the core passed over, and the reader away about one
+    // round of the list, at each microframe around it: it comes round as
+    // the reader returns.
+    for extra in 0..24 {
+        let (bench, mut hc, target) = board::<Dwc2>();
+        let microphone = hc.open_iso(&target, &MICROPHONE, true).expect("IN");
+        milliseconds(&bench, &mut hc, 2);
+        let _ = read_all(&mut hc, microphone);
+        bench.0.borrow_mut().iso_skip = 1;
+        bench.sleep(31 * MILLISECOND + extra * MILLISECOND / 8);
+        let _ = read_all(&mut hc, microphone);
+        milliseconds(&bench, &mut hc, 2);
+        no_violations(&bench);
+    }
+}
+
+#[test]
+fn dwc2_takes_no_packet_for_missed_on_one_frame_number_read_ahead() {
+    // As the ESP32-P4's core now and then reads HFNUM two microframes
+    // ahead, once.
+    let (bench, mut hc, target) = board::<Dwc2>();
+    let microphone = hc.open_iso(&target, &MICROPHONE, true).expect("IN");
+    let earpiece = hc.open_iso(&target, &EARPIECE, false).expect("OUT");
+    let mut sent = 0;
+    milliseconds(&bench, &mut hc, 2);
+    bench.0.borrow().hfnum_jumps.set(20);
+    for _ in 0..100 {
+        while hc.iso_room(earpiece) > 0 {
+            assert!(hc.iso_write(earpiece, &packet(sent, 24)), "taken");
+            sent += 1;
+        }
+        let _ = read_all(&mut hc, microphone);
+        // A microframe more than a millisecond, so the reads come in every
+        // microframe of a frame in turn.
+        bench.sleep(MILLISECOND * 9 / 8);
+        hc.service(|_| {}).expect("the controller runs");
+    }
+    assert_eq!(bench.0.borrow().hfnum_jumps.get(), 0, "every jump read");
+    assert_eq!(hc.iso_missed(microphone), 0);
+    assert_eq!(hc.iso_missed(earpiece), 0);
+    no_violations(&bench);
+}
+
+#[test]
+fn dwc2_starts_a_stream_again_after_the_core_halts_it() {
+    let (bench, mut hc, target) = board::<Dwc2>();
+    let microphone = hc.open_iso(&target, &MICROPHONE, true).expect("IN");
+    milliseconds(&bench, &mut hc, 2);
+    bench.0.borrow_mut().iso_babble = 1;
+    let _ = read_all(&mut hc, microphone);
+    let mut heard = 0;
+    for _ in 0..10 {
+        milliseconds(&bench, &mut hc, 1);
+        heard += read_all(&mut hc, microphone).len();
+    }
+    assert!(heard >= 60, "streaming again: {heard}");
+    assert!(hc.iso_missed(microphone) > 0, "what the halt lost, counted");
+    let channel = 1 + crate::dwc2::MAX_PIPES + microphone;
+    assert_eq!(bench.0.borrow().interrupts(channel), 0, "acknowledged");
+    no_violations(&bench);
+}
+
+#[test]
+fn dwc2_gets_the_pages_back_of_a_channel_that_halts_late() {
+    let mut camera = model::xhci::camera(0, 0);
+    camera.video = None;
+    // The base and 129 pages: one wide endpoint's 128, and not the two a
+    // second needs.
+    let (bench, mut hc) = Dwc2::with_memory(camera, crate::dwc2::BASE_AREA_BYTES + 129 * 4096);
+    let mut target = opened(&mut hc);
+    hc.assign(&mut target, 1, 64).expect("addressed");
+    let wide = Endpoint {
+        number: 2,
+        max_packet: 1024 | (2 << 11),
+        interval: 1,
+    };
+    let iso = hc.open_iso(&target, &wide, true).expect("open");
+    bench.0.borrow_mut().wedged = true;
+    hc.close_iso(iso);
+    assert_eq!(
+        hc.open_iso(&target, &wide, true).map(|_| ()),
+        Err(Error::Memory),
+        "its pages kept while it may still write them"
+    );
+    bench.0.borrow_mut().wedged = false;
+    milliseconds(&bench, &mut hc, 1);
+    let again = hc.open_iso(&target, &wide, true);
+    assert!(again.is_ok(), "the pages came back: {again:?}");
+}
+
+#[test]
+fn dwc2_moves_a_full_speed_headset_s_packets_a_frame_each_way() {
+    let (bench, mut hc) = Dwc2::with(model::ohci::headset());
+    let mut target = opened_at(&mut hc, Speed::Full);
+    hc.assign(&mut target, 1, 64).expect("addressed");
+    let stream = Endpoint {
+        max_packet: 192,
+        ..MICROPHONE
+    };
+    let microphone = hc.open_iso(&target, &stream, true).expect("IN");
+    let earpiece = hc.open_iso(&target, &stream, false).expect("OUT");
+    let (mut sent, mut heard) = (0, Vec::new());
+    for _ in 0..40 {
+        while hc.iso_room(earpiece) > 0 {
+            assert!(hc.iso_write(earpiece, &packet(sent, 192)), "taken");
+            sent += 1;
+        }
+        milliseconds(&bench, &mut hc, 1);
+        heard.extend(read_all(&mut hc, microphone));
+    }
+    let got = received(&bench);
+    assert!((37..=40).contains(&got.len()), "one a frame: {}", got.len());
+    assert!(got.iter().enumerate().all(|(n, p)| *p == packet(n, 192)));
+    assert!(
+        (37..=40).contains(&heard.len()),
+        "one a frame: {}",
+        heard.len()
+    );
+    assert!(heard.iter().enumerate().all(|(n, p)| *p == packet(n, 192)));
+    assert_eq!(hc.iso_missed(microphone) + hc.iso_missed(earpiece), 0);
+    no_violations(&bench);
+}
+
+#[test]
+fn dwc2_refuses_what_it_cannot_move() {
+    let (_bench, mut hc, mut target) = board::<Dwc2>();
+    let wide_out = Endpoint {
+        max_packet: 1024 | (2 << 11),
+        ..EARPIECE
+    };
+    assert_eq!(
+        hc.open_iso(&target, &wide_out, false),
+        Err(Error::TooLong),
+        "past the periodic FIFO"
+    );
+    let _first = hc.open_iso(&target, &MICROPHONE, true).expect("one");
+    let _second = hc.open_iso(&target, &EARPIECE, false).expect("two");
+    assert_eq!(
+        hc.open_iso(&target, &MICROPHONE, true),
+        Err(Error::NoPipe),
+        "past MAX_ISOS"
+    );
+    target.speed = Speed::Low;
+    hc.close_iso(0);
+    assert_eq!(
+        hc.open_iso(&target, &MICROPHONE, true),
+        Err(Error::Unsupported)
+    );
+    target.speed = Speed::Full;
+    assert_eq!(
+        hc.open_iso(&target, &wide_out, true),
+        Err(Error::TooLong),
+        "three transactions at full speed"
+    );
+    target.translator = Some((1, 1));
+    assert_eq!(
+        hc.open_iso(&target, &MICROPHONE, true),
+        Err(Error::Unsupported),
+        "a split"
+    );
+}
+
+#[test]
+fn dwc2_shares_its_pool_and_gets_its_pages_back() {
+    let mut camera = model::xhci::camera(0, 0);
+    camera.video = None;
+    // The base and 200 pages of pool.
+    let (bench, mut hc) = Dwc2::with_memory(camera, crate::dwc2::BASE_AREA_BYTES + 200 * 4096);
+    let mut target = opened(&mut hc);
+    hc.assign(&mut target, 1, 64).expect("addressed");
+    let wide = Endpoint {
+        number: 2,
+        max_packet: 1024 | (2 << 11),
+        interval: 1,
+    };
+    let first = hc.open_iso(&target, &wide, true).expect("128 pages");
+    // 72 pages left: 36 queued.
+    let second = hc.open_iso(&target, &wide, true).expect("the rest");
+    hc.close_iso(first);
+    let mut bytes = [0; ISO_INTERVAL_BYTES];
+    milliseconds(&bench, &mut hc, 20);
+    let mut kept = 0;
+    while hc.iso_read(second, &mut bytes).is_some() {
+        kept += 1;
+    }
+    assert_eq!(kept, 36, "half of 72 buffers held");
+    hc.close_iso(second);
+    assert!(hc.open_iso(&target, &wide, true).is_ok(), "pages back");
+    no_violations(&bench);
+}
+
+#[test]
+fn dwc2_with_no_pool_opens_no_isochronous_endpoint() {
+    let (_bench, mut hc) = Dwc2::with_memory(headset(), crate::dwc2::BASE_AREA_BYTES);
+    let target = opened(&mut hc);
+    assert_eq!(hc.open_iso(&target, &MICROPHONE, true), Err(Error::Memory));
+}
+
+#[test]
+fn dwc2_closing_takes_the_channel_out_of_the_frames_and_halts_it() {
+    let (bench, mut hc, target) = board::<Dwc2>();
+    let microphone = hc.open_iso(&target, &MICROPHONE, true).expect("IN");
+    milliseconds(&bench, &mut hc, 2);
+    let channel = 1 + crate::dwc2::MAX_PIPES + microphone;
+    assert!(bench.0.borrow().running(channel));
+    hc.close_iso(microphone);
+    assert!(!bench.0.borrow().running(channel), "halted");
+    assert!(
+        bench
+            .0
+            .borrow()
+            .frame_list()
+            .iter()
+            .all(|entry| entry & (1 << channel) == 0),
+        "out of every frame"
+    );
+    let sent = bench.traffic(0x83).sent;
+    milliseconds(&bench, &mut hc, 40);
+    assert_eq!(bench.traffic(0x83).sent, sent, "nothing more moved");
+    no_violations(&bench);
+}
+
+#[test]
 fn a_device_without_both_streams_is_not_earphones_and_is_released() {
     let (Xhci(shared), mut hc) = Xhci::with(model::xhci::stick(Speed::High));
     let target = opened(&mut hc);
@@ -676,8 +1028,8 @@ fn a_device_without_both_streams_is_not_earphones_and_is_released() {
     assert_eq!(shared.borrow().world.devices[0].configured, 0);
 }
 
-/// Large packets, on xHCI only: a camera's video stream, 1024 bytes each
-/// microframe.
+/// Large packets, on xHCI and DWC2: a camera's video stream, 1024 bytes
+/// each microframe, or three times that.
 mod camera {
     use super::*;
 
@@ -695,17 +1047,21 @@ mod camera {
     /// The model with the camera on root port 0, sending the model's
     /// numbered packets rather than video, and the controller with it
     /// addressed.
-    fn board() -> (Xhci, <Xhci as Bench>::Hc, Target) {
+    fn board_on<B: Bench>() -> (B, B::Hc, Target) {
         let mut camera = model::xhci::camera(0, 0);
         camera.video = None;
-        let (bench, mut hc) = Xhci::with(camera);
+        let (bench, mut hc) = B::with(camera);
         let mut target = opened(&mut hc);
         hc.assign(&mut target, 1, 64).expect("addressed");
         (bench, hc, target)
     }
 
+    fn board() -> (Xhci, <Xhci as Bench>::Hc, Target) {
+        board_on::<Xhci>()
+    }
+
     /// Let `n` milliseconds pass, reading `iso` after each.
-    fn reading(bench: &Xhci, hc: &mut <Xhci as Bench>::Hc, n: usize, iso: usize) -> Vec<Vec<u8>> {
+    fn reading<B: Bench>(bench: &B, hc: &mut B::Hc, n: usize, iso: usize) -> Vec<Vec<u8>> {
         let mut packets = Vec::new();
         for _ in 0..n {
             milliseconds(bench, hc, 1);
@@ -725,8 +1081,8 @@ mod camera {
     }
 
     /// `endpoint` moves a whole interval's bytes each microframe.
-    fn moves_each_microframe(endpoint: &Endpoint) {
-        let (bench, mut hc, target) = board();
+    fn moves_each_microframe<B: Bench>(endpoint: &Endpoint) {
+        let (bench, mut hc, target) = board_on::<B>();
         let iso = hc.open_iso(&target, endpoint, true).expect("open");
         let packets = reading(&bench, &mut hc, 40, iso);
         assert!(packets.len() >= 39 * 8, "{} packets", packets.len());
@@ -741,17 +1097,17 @@ mod camera {
 
     #[test]
     fn a_1024_byte_endpoint_moves_a_whole_packet_each_microframe() {
-        moves_each_microframe(&VIDEO);
+        moves_each_microframe::<Xhci>(&VIDEO);
     }
 
     #[test]
     fn a_three_transaction_endpoint_moves_3072_bytes_each_microframe() {
-        moves_each_microframe(&WIDE);
+        moves_each_microframe::<Xhci>(&WIDE);
     }
 
     /// `endpoint` loses nothing while its reader is away 5 ms.
-    fn rides_out_5_ms_away(endpoint: &Endpoint) {
-        let (bench, mut hc, target) = board();
+    fn rides_out_5_ms_away<B: Bench>(endpoint: &Endpoint) {
+        let (bench, mut hc, target) = board_on::<B>();
         let iso = hc.open_iso(&target, endpoint, true).expect("open");
         let mut packets = reading(&bench, &mut hc, 2, iso);
         bench.sleep(5 * MILLISECOND);
@@ -768,17 +1124,17 @@ mod camera {
 
     #[test]
     fn a_1024_byte_endpoint_rides_out_5_ms_away() {
-        rides_out_5_ms_away(&VIDEO);
+        rides_out_5_ms_away::<Xhci>(&VIDEO);
     }
 
     #[test]
     fn a_three_transaction_endpoint_rides_out_5_ms_away() {
-        rides_out_5_ms_away(&WIDE);
+        rides_out_5_ms_away::<Xhci>(&WIDE);
     }
 
     /// A reader of `endpoint` away 20 ms finds the newest `held` packets.
-    fn falls_behind(endpoint: &Endpoint, held: usize) {
-        let (bench, mut hc, target) = board();
+    fn falls_behind<B: Bench>(endpoint: &Endpoint, held: usize) {
+        let (bench, mut hc, target) = board_on::<B>();
         let iso = hc.open_iso(&target, endpoint, true).expect("open");
         milliseconds(&bench, &mut hc, 20);
         let packets = read_all(&mut hc, iso);
@@ -799,12 +1155,42 @@ mod camera {
 
     #[test]
     fn a_reader_that_falls_behind_keeps_the_newest_128_packets() {
-        falls_behind(&VIDEO, 128);
+        falls_behind::<Xhci>(&VIDEO, 128);
     }
 
     #[test]
     fn a_reader_of_three_transactions_that_falls_behind_keeps_the_newest_64() {
-        falls_behind(&WIDE, 64);
+        falls_behind::<Xhci>(&WIDE, 64);
+    }
+
+    #[test]
+    fn dwc2_moves_1024_bytes_each_microframe() {
+        moves_each_microframe::<Dwc2>(&VIDEO);
+    }
+
+    #[test]
+    fn dwc2_moves_3072_bytes_each_microframe() {
+        moves_each_microframe::<Dwc2>(&WIDE);
+    }
+
+    #[test]
+    fn dwc2_rides_out_5_ms_away_at_1024_bytes() {
+        rides_out_5_ms_away::<Dwc2>(&VIDEO);
+    }
+
+    #[test]
+    fn dwc2_rides_out_5_ms_away_at_3072_bytes() {
+        rides_out_5_ms_away::<Dwc2>(&WIDE);
+    }
+
+    #[test]
+    fn dwc2_keeps_the_newest_128_packets_of_1024_bytes() {
+        falls_behind::<Dwc2>(&VIDEO, 128);
+    }
+
+    #[test]
+    fn dwc2_keeps_the_newest_64_packets_of_3072_bytes() {
+        falls_behind::<Dwc2>(&WIDE, 64);
     }
 
     #[test]
@@ -909,24 +1295,47 @@ mod camera {
     }
 }
 
-/// A UVC camera through [`Webcam`], on xHCI: the PC-W3's descriptor, 1024
-/// bytes a microframe.
+/// A UVC camera through [`Webcam`], on xHCI and DWC2: the PC-W3's
+/// descriptor, 1024 bytes a microframe.
 mod webcam {
     use super::*;
     use crate::uvc::{self, Frames, Kind, Webcam};
 
     /// The camera, enumerated, with frames of `frame_bytes` that it says
     /// need `payload` bytes a microframe.
-    fn board(frame_bytes: usize, payload: u32) -> (Xhci, <Xhci as Bench>::Hc, Webcam) {
-        let (bench, mut hc) = Xhci::with(model::xhci::camera(frame_bytes, payload));
+    fn board_on<B: Bench>(frame_bytes: usize, payload: u32) -> (B, B::Hc, Webcam) {
+        let (bench, mut hc) = B::with(model::xhci::camera(frame_bytes, payload));
         let target = opened(&mut hc);
         let webcam = Webcam::enumerate(&mut hc, target, 1).expect("a camera");
         (bench, hc, webcam)
     }
 
+    fn board(frame_bytes: usize, payload: u32) -> (Xhci, <Xhci as Bench>::Hc, Webcam) {
+        board_on::<Xhci>(frame_bytes, payload)
+    }
+
     #[test]
     fn the_camera_agrees_on_640x480_streams_whole_frames_and_stops() {
-        let (bench, mut hc, mut webcam) = board(20_000, 0x400);
+        streams_640x480::<Xhci>();
+    }
+
+    #[test]
+    fn dwc2_streams_640x480_from_the_camera() {
+        streams_640x480::<Dwc2>();
+    }
+
+    #[test]
+    fn a_camera_asking_for_three_transactions_streams_whole_frames() {
+        streams_1080p::<Xhci>();
+    }
+
+    #[test]
+    fn dwc2_streams_1080p_at_three_transactions_a_microframe() {
+        streams_1080p::<Dwc2>();
+    }
+
+    fn streams_640x480<B: Bench>() {
+        let (bench, mut hc, mut webcam) = board_on::<B>(20_000, 0x400);
         assert_eq!(bench.device().configured, 1);
         let vga = webcam.camera.frame(Kind::Mjpeg, 640, 480).expect("640x480");
         let streaming = webcam.start(&mut hc, &vga).expect("streaming");
@@ -989,9 +1398,8 @@ mod webcam {
         no_violations(&bench);
     }
 
-    #[test]
-    fn a_camera_asking_for_three_transactions_streams_whole_frames() {
-        let (bench, mut hc, mut webcam) = board(300_000, 3 * 1024);
+    fn streams_1080p<B: Bench>() {
+        let (bench, mut hc, mut webcam) = board_on::<B>(300_000, 3 * 1024);
         let hd = webcam.camera.frame(Kind::Mjpeg, 1920, 1080).expect("1080p");
         let streaming = webcam.start(&mut hc, &hd).expect("streaming");
         assert_eq!(streaming.alternate.setting, 7, "3 x 1024 bytes");

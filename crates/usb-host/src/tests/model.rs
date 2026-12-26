@@ -51,6 +51,26 @@ pub(in crate::tests) struct IsoTraffic {
     last: Option<u64>,
 }
 
+impl IsoTraffic {
+    /// A packet moved in (micro)frame `at`: one that did not follow the
+    /// last ran dry between them.
+    pub(super) fn moved(&mut self, at: u64) {
+        if self.last.is_some_and(|last| last + 1 != at) {
+            self.dry += 1;
+        }
+        self.last = Some(at);
+    }
+
+    /// A frame ended at (micro)frame `last`: a stream that had nothing in
+    /// it ran dry.
+    pub(super) fn end(&mut self, last: u64) {
+        if self.last.is_some_and(|at| at < last) {
+            self.dry += 1;
+            self.last = None;
+        }
+    }
+}
+
 const CAPLENGTH: u32 = 0x10;
 const OP: u32 = CAPLENGTH;
 
@@ -501,10 +521,7 @@ impl Model {
             }
             let short = self.iso_short;
             let traffic = self.iso.entry((device, endpoint)).or_default();
-            if traffic.last.is_some_and(|last| last + 1 != at) {
-                traffic.dry += 1;
-            }
-            traffic.last = Some(at);
+            traffic.moved(at);
             let n = traffic.sent;
             let moved = if inward {
                 traffic.sent += 1;
@@ -529,21 +546,28 @@ impl Model {
     }
 
     /// The `wMaxPacketSize` of isochronous endpoint `endpoint` of `device`,
-    /// if its configuration has one.
+    /// if its configuration has one: its first alternate setting's.
     fn iso_endpoint(&self, device: usize, endpoint: u8) -> Option<usize> {
+        self.iso_sizes(device, endpoint).first().copied()
+    }
+
+    /// Every `wMaxPacketSize` isochronous endpoint `endpoint` of `device`
+    /// has, an alternate setting's each.
+    pub(super) fn iso_sizes(&self, device: usize, endpoint: u8) -> Vec<usize> {
         let bytes = &self.devices[device].configuration;
+        let mut sizes = Vec::new();
         let mut at = 0;
         while at + 7 <= bytes.len() {
             let length = usize::from(bytes[at]).max(1);
             if bytes[at + 1] == 5 && bytes[at + 2] == endpoint && bytes[at + 3] & 3 == 1 {
-                return Some(usize::from(u16::from_le_bytes([
+                sizes.push(usize::from(u16::from_le_bytes([
                     bytes[at + 4],
                     bytes[at + 5],
                 ])));
             }
             at += length;
         }
-        None
+        sizes
     }
 
     /// At the end of a frame: a stream whose last microframe had nothing
@@ -551,10 +575,7 @@ impl Model {
     fn end_iso_frame(&mut self) {
         let last = self.frame * 8 + 7;
         for traffic in self.iso.values_mut() {
-            if traffic.last.is_some_and(|at| at < last) {
-                traffic.dry += 1;
-                traffic.last = None;
-            }
+            traffic.end(last);
         }
     }
 

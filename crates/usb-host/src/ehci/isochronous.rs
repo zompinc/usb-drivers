@@ -45,7 +45,7 @@ use super::{
     Controller, Error, FIRST_ISO_BUFFER, FIRST_ITD, FRAME_LIST, FRAMES, ITD_SLOT, PAGE, TERMINATE,
 };
 use crate::host::{Endpoint, Target};
-use crate::iso::{Buffers, Held, Schedule};
+use crate::iso::{Buffers, Held, Schedule, Stream};
 use crate::usb::Speed;
 use crate::{Clock, Dma, MILLISECOND, Registers};
 
@@ -135,16 +135,11 @@ struct Queued {
 /// One isochronous endpoint's bookkeeping.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Iso {
-    inward: bool,
     max_packet: usize,
     /// The microframe each packet is due in.
     schedule: Schedule,
-    /// Packets that may be queued at once: [`ISO_FRAMES`] frames of them.
-    capacity: usize,
-    /// The packets queued, oldest first.
-    packets: [Queued; ISO_QUEUED],
-    oldest: usize,
-    queued: usize,
+    /// The packets queued, up to [`ISO_FRAMES`] frames of them.
+    stream: Stream<Queued, ISO_QUEUED>,
     /// The frame each iTD in use is linked in, oldest first.
     frames: [u16; ITD_RING],
     first_itd: usize,
@@ -152,14 +147,9 @@ pub(super) struct Iso {
     pool: Buffers<{ ISO_PAGES * PAGE_SLOTS / 32 }>,
     /// IN packets read and not taken: buffer and length.
     held: Held<ISO_HELD>,
-    missed: u32,
 }
 
 impl Iso {
-    fn miss(&mut self) {
-        self.missed = self.missed.saturating_add(1);
-    }
-
     fn newest_itd(&self) -> Option<(usize, u16)> {
         let index = (self.first_itd + self.itds.checked_sub(1)?) % ITD_RING;
         Some((index, *self.frames.get(index)?))
@@ -174,9 +164,7 @@ const FURTHEST: u32 = (((ISO_FRAMES + 1) << (MAX_INTERVAL - 4)) + 4) as u32;
 /// only as far as a packet is ever queued, so one left from before an
 /// absence of up to 2.048 s, less that, counts as gone by.
 const fn gone_by(now: u32, frame: u32, frames: u32) -> bool {
-    let ahead = frame.wrapping_sub(now) & FRAME_MASK;
-    let behind = now.wrapping_sub(frame) & FRAME_MASK;
-    behind >= frames && !(ahead > 0 && ahead <= FURTHEST)
+    crate::iso::gone_by(now, frame, frames, FRAME_MASK, FURTHEST)
 }
 
 impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
@@ -212,19 +200,14 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         // bInterval n: a packet every 2^(n-1) microframes.
         let step = 1_usize << (endpoint.interval.clamp(1, MAX_INTERVAL) - 1);
         let mut state = Iso {
-            inward,
             max_packet,
             schedule: Schedule::new(step as u32, FRINDEX_BITS),
-            capacity: ISO_FRAMES * (MICROFRAMES / step).max(1),
-            packets: [Queued::default(); ISO_QUEUED],
-            oldest: 0,
-            queued: 0,
+            stream: Stream::new(inward, ISO_FRAMES * (MICROFRAMES / step).max(1)),
             frames: [0; ITD_RING],
             first_itd: 0,
             itds: 0,
             pool: Buffers::new(),
             held: Held::new(),
-            missed: 0,
         };
         for index in 0..ITD_RING {
             self.write_itd(iso, index, target, endpoint.number, &state)?;
@@ -253,7 +236,12 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         self.memory.write32(at + ITD_NEXT, TERMINATE);
         let mut extra = [
             u32::from(target.address & 0x7F) | (u32::from(number & 0xF) << 8),
-            state.max_packet as u32 | if state.inward { PAGE_DIRECTION_IN } else { 0 },
+            state.max_packet as u32
+                | if state.stream.inward {
+                    PAGE_DIRECTION_IN
+                } else {
+                    0
+                },
             PAGE_MULT_ONE,
         ]
         .into_iter();
@@ -275,7 +263,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     /// Queue IN requests on `iso` until its capacity is, or no buffer or
     /// iTD is free.
     fn top_up(&mut self, iso: usize, state: &mut Iso) {
-        while state.inward && state.queued < state.capacity {
+        while state.stream.inward && state.stream.has_room() {
             let Some(slot) = state.pool.take() else {
                 break;
             };
@@ -303,9 +291,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             return Err(Error::NoPipe);
         }
         let soonest = self.microframe() + self.iso_lead;
-        let (microframe, missed) = state.schedule.place(soonest, state.queued);
+        let (microframe, missed) = state.schedule.place(soonest, state.stream.len());
         if missed {
-            state.miss();
+            state.stream.miss();
         }
         let frame = microframe >> 3;
         let index = match state.newest_itd() {
@@ -325,15 +313,11 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             transaction,
         );
         self.memory.barrier();
-        let at = (state.oldest + state.queued) % ISO_QUEUED;
-        if let Some(place) = state.packets.get_mut(at) {
-            *place = Queued {
-                slot: slot as u16,
-                microframe: microframe as u16,
-                itd: index as u8,
-            };
-        }
-        state.queued += 1;
+        state.stream.push(Queued {
+            slot: slot as u16,
+            microframe: microframe as u16,
+            itd: index as u8,
+        });
         Ok(())
     }
 
@@ -408,10 +392,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             return;
         };
         let now = self.microframe() >> 3;
-        while let Some(packet) = state.packets.get(state.oldest).copied() {
-            if state.queued == 0 {
-                break;
-            }
+        while let Some(packet) = state.stream.oldest() {
             let word = itd(iso, usize::from(packet.itd))
                 + ITD_TRANSACTIONS
                 + 4 * (usize::from(packet.microframe) & 7);
@@ -424,30 +405,29 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                 // Missed: it must not move when the frame list comes round.
                 self.memory.write32(word, 0);
                 state.pool.give(slot);
-                state.miss();
+                state.stream.miss();
             } else if transaction & TX_ERRORS != 0 {
                 state.pool.give(slot);
-                state.miss();
-            } else if state.inward {
+                state.stream.miss();
+            } else if state.stream.inward {
                 let length = ((transaction >> TX_LENGTH_SHIFT) & TX_LENGTH_MASK) as usize;
                 if let Some(dropped) = state.held.push(slot, length.min(state.max_packet)) {
                     state.pool.give(dropped);
-                    state.miss();
+                    state.stream.miss();
                 }
             } else {
                 state.pool.give(slot);
             }
-            state.oldest = (state.oldest + 1) % ISO_QUEUED;
-            state.queued -= 1;
+            state.stream.pop();
         }
         // What the controller wrote to the buffers, after the words that
         // said it was done.
         self.memory.barrier();
         self.leave_frames(iso, &mut state, now);
-        if !state.inward && state.queued == 0 {
+        if !state.stream.inward && state.stream.len() == 0 {
             let soonest = self.microframe() + self.iso_lead;
             if state.schedule.lapse(soonest) {
-                state.miss();
+                state.stream.miss();
             }
         }
         self.top_up(iso, &mut state);
@@ -460,11 +440,10 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     /// are all taken.
     fn leave_frames(&mut self, iso: usize, state: &mut Iso, now: u32) {
         while let Some(&frame) = state.frames.get(state.first_itd) {
-            let in_use = state.queued > 0
-                && state
-                    .packets
-                    .get(state.oldest)
-                    .is_some_and(|packet| usize::from(packet.itd) == state.first_itd);
+            let in_use = state
+                .stream
+                .oldest()
+                .is_some_and(|packet| usize::from(packet.itd) == state.first_itd);
             if state.itds == 0
                 || in_use
                 || !gone_by(now, u32::from(frame), 1)
@@ -487,10 +466,10 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let Some(mut state) = self.isos.get(iso).copied().flatten() else {
             return false;
         };
-        if state.inward
+        if state.stream.inward
             || packet.is_empty()
             || packet.len() > state.max_packet
-            || state.queued >= state.capacity
+            || !state.stream.has_room()
         {
             return false;
         }
@@ -520,8 +499,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             .get(iso)
             .copied()
             .flatten()
-            .filter(|state| !state.inward && state.itds < ITD_RING)
-            .map_or(0, |state| state.capacity - state.queued)
+            .filter(|state| state.itds < ITD_RING)
+            .map_or(0, |state| state.stream.room())
     }
 
     /// Packets queued on isochronous OUT endpoint `iso` and not yet sent,
@@ -532,8 +511,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             .get(iso)
             .copied()
             .flatten()
-            .filter(|state| !state.inward)
-            .map_or(0, |state| state.queued)
+            .map_or(0, |state| state.stream.queued_out())
     }
 
     /// The oldest packet isochronous IN endpoint `iso` received and nobody
@@ -562,7 +540,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             .get(iso)
             .copied()
             .flatten()
-            .map_or(0, |state| state.missed)
+            .map_or(0, |state| state.stream.missed())
     }
 
     /// Take `iso`'s iTDs out of the frame list, and wait until the

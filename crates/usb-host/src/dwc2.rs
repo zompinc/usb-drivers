@@ -1,6 +1,7 @@
 //! Synopsys's `DesignWare` USB 2.0 OTG controller (DWC2) as a host, in its
 //! descriptor DMA mode ("scatter/gather"): its reset into host mode, its one
-//! root port, control transfers and interrupt IN pipes.
+//! root port, control transfers, interrupt IN pipes, and isochronous
+//! endpoints (`isochronous`).
 //!
 //! # Channels and descriptors
 //!
@@ -28,13 +29,19 @@
 //! DMA mode (Linux's `dwc2` driver says the same), so [`Host::open`] refuses
 //! such a device with [`Error::Unsupported`]. A full- or low-speed device
 //! on the root port itself, and a high-speed device behind any number of
-//! high-speed hubs, are driven. Isochronous and bulk transfers are not yet.
+//! high-speed hubs, are driven. Bulk transfers are not yet.
+//!
+//! The ESP32-P4's high-speed port fails a low-speed device's first
+//! transaction, under ESP-IDF's driver as well
+//! (espressif/esp-idf#19782); a full-speed one works.
 //!
 //! # The memory
 //!
-//! [`AREA_BYTES`]: the first [`DESCRIPTOR_BYTES`] the frame list and the
-//! descriptor lists, which the controller writes back while it runs, so
-//! they must not be cached; the rest buffers, which may be. The driver
+//! At least [`BASE_AREA_BYTES`], and [`AREA_BYTES`] for isochronous
+//! endpoints of every size: the first [`DESCRIPTOR_BYTES`] the frame list
+//! and the descriptor lists, which the controller writes back while it
+//! runs, so they must not be cached; the rest buffers, which may be. The
+//! driver
 //! [flushes](Dma::flush) a buffer after it writes one and
 //! [invalidates](Dma::invalidate) one before it reads what the controller
 //! wrote, so a window that caches them is as good as one that does not.
@@ -42,15 +49,24 @@
 //! * page 0: the frame list, and channel 0's control descriptor;
 //! * page 1: [`MAX_PIPES`] interrupt pipes' descriptor lists, 512 bytes
 //!   apart, as a list's address must be;
-//! * page 2: the SETUP packet and the control data stage;
-//! * page 3: each pipe's buffers, a packet a descriptor.
+//! * page 2: [`MAX_ISOS`] isochronous endpoints' lists, 2048 bytes each and
+//!   as far apart;
+//! * page 3: the SETUP packet and the control data stage;
+//! * page 4: each pipe's buffers, a packet a descriptor;
+//! * the pages past [`BASE_AREA_BYTES`]: a pool the isochronous endpoints
+//!   take their buffers from, up to [`ISO_POOL_PAGES`] pages.
 
 pub use crate::host::{
     CONTROL_BYTES, Data, Error, PIPE_BYTES, Packet, RootPort, RootReset, Target,
 };
-use crate::host::{Endpoint, Host, Place, set_address};
+use crate::host::{Endpoint, Host, ISO_BYTES, Place, set_address};
+use crate::iso::Buffers;
 use crate::usb::{Setup, Speed};
 use crate::{Clock, Dma, MILLISECOND, Parts, Registers, wait_for};
+
+mod isochronous;
+
+pub use isochronous::{ISO_HELD, ISO_MAX_PAGES, ISO_POOL_PAGES, ISO_QUEUED, MAX_ISOS};
 
 // ---------------------------------------------------------------------------
 // Registers
@@ -71,6 +87,7 @@ const GDFIFOCFG: u32 = 0x05C;
 const HPTXFSIZ: u32 = 0x100;
 const HCFG: u32 = 0x400;
 const HFIR: u32 = 0x404;
+const HFNUM: u32 = 0x408;
 const HAINTMSK: u32 = 0x418;
 const HFLBADDR: u32 = 0x41C;
 const HPRT0: u32 = 0x440;
@@ -159,9 +176,12 @@ const CHAR_IN: u32 = 1 << 15;
 const CHAR_LOW_SPEED: u32 = 1 << 17;
 const CHAR_TYPE_SHIFT: u32 = 18;
 const TYPE_CONTROL: u32 = 0;
+const TYPE_ISOCHRONOUS: u32 = 1;
 const TYPE_INTERRUPT: u32 = 3;
-/// `HCCHAR`'s transactions a (micro)frame: one.
-const CHAR_ONE_PER_FRAME: u32 = 1 << 20;
+/// `HCCHAR`'s transactions a (micro)frame.
+const CHAR_TRANSACTIONS_SHIFT: u32 = 20;
+const CHAR_TRANSACTIONS_MASK: u32 = 3 << CHAR_TRANSACTIONS_SHIFT;
+const CHAR_ONE_PER_FRAME: u32 = 1 << CHAR_TRANSACTIONS_SHIFT;
 const CHAR_ADDRESS_SHIFT: u32 = 22;
 const CHAR_DISABLE: u32 = 1 << 30;
 const CHAR_ENABLE: u32 = 1 << 31;
@@ -205,12 +225,17 @@ const DESC_BYTES_MASK: u32 = 0x1_FFFF;
 // ---------------------------------------------------------------------------
 
 const PAGE: usize = 4096;
-/// The memory the controller is given.
-pub const AREA_BYTES: usize = 4 * PAGE;
+/// The least memory the controller is given: enough for control
+/// transfers and interrupt pipes, and for no isochronous endpoint.
+pub const BASE_AREA_BYTES: usize = 5 * PAGE;
+/// The memory for every isochronous endpoint at its largest: the base
+/// and a pool of [`ISO_POOL_PAGES`]. Anything between the two is a
+/// smaller pool.
+pub const AREA_BYTES: usize = BASE_AREA_BYTES + ISO_POOL_PAGES * PAGE;
 /// The part of it that must not be cached: the frame list and the
 /// descriptor lists, whose status words the controller writes while the
 /// program reads and writes their neighbours.
-pub const DESCRIPTOR_BYTES: usize = 2 * PAGE;
+pub const DESCRIPTOR_BYTES: usize = 3 * PAGE;
 /// The frame list's entries.
 const FRAMES: usize = 64;
 const FRAME_LIST: usize = 0;
@@ -222,9 +247,10 @@ pub const MAX_PIPES: usize = 8;
 /// Each pipe's descriptors: packets it holds between two starts.
 pub const PIPE_DESCRIPTORS: usize = 4;
 const FIRST_PIPE_LIST: usize = PAGE;
-const SETUP_BUFFER: usize = 2 * PAGE;
+const FIRST_ISO_LIST: usize = 2 * PAGE;
+const SETUP_BUFFER: usize = 3 * PAGE;
 const CONTROL_BUFFER: usize = SETUP_BUFFER + 64;
-const FIRST_PIPE_BUFFER: usize = 3 * PAGE;
+const FIRST_PIPE_BUFFER: usize = 4 * PAGE;
 /// The channel control transfers use; pipe `n` uses channel `n + 1`.
 const CONTROL_CHANNEL: u32 = 0;
 
@@ -244,11 +270,16 @@ const _: () = assert!(
 const MAX_CONTROL_PACKET: usize = 64;
 const _: () = assert!(
     CONTROL_BUFFER + CONTROL_BYTES.next_multiple_of(MAX_CONTROL_PACKET) <= FIRST_PIPE_BUFFER,
-    "control buffers, rounded up to whole packets, fit page 2"
+    "control buffers, rounded up to whole packets, fit page 3"
 );
 const _: () = assert!(
-    FIRST_PIPE_BUFFER + MAX_PIPES * PIPE_DESCRIPTORS * PIPE_BYTES <= AREA_BYTES,
-    "pipe buffers fit page 3"
+    FIRST_PIPE_BUFFER + MAX_PIPES * PIPE_DESCRIPTORS * PIPE_BYTES <= BASE_AREA_BYTES,
+    "pipe buffers fit page 4"
+);
+const _: () = assert!(
+    FIRST_ISO_LIST + MAX_ISOS * isochronous::LIST_BYTES <= SETUP_BUFFER
+        && SETUP_BUFFER == DESCRIPTOR_BYTES,
+    "the isochronous lists fit page 2, the last uncached"
 );
 
 const fn pipe_list(pipe: usize) -> usize {
@@ -348,6 +379,11 @@ pub struct Controller<R, D, C> {
     /// Channels that would not halt: each must halt before it starts again.
     stuck: u32,
     pipes: [Option<Pipe>; MAX_PIPES],
+    isos: [Option<isochronous::Iso>; MAX_ISOS],
+    /// The pool's pages not taken.
+    pool: Buffers<{ isochronous::POOL_WORDS }>,
+    /// The periodic FIFO's bytes: the largest isochronous OUT packet.
+    periodic_bytes: usize,
 }
 
 impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
@@ -375,6 +411,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             channels,
             stuck: 0,
             pipes: [None; MAX_PIPES],
+            isos: [None; MAX_ISOS],
+            pool: Buffers::first(0),
+            periodic_bytes: 0,
         };
         match controller.bring_up() {
             Ok(()) => Ok(controller),
@@ -394,11 +433,11 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         }
         self.write(PCGCTL, 0);
 
-        for offset in (0..AREA_BYTES).step_by(4) {
+        for offset in (0..BASE_AREA_BYTES).step_by(4) {
             self.memory.write32(offset, 0);
         }
         self.memory
-            .flush(DESCRIPTOR_BYTES, AREA_BYTES - DESCRIPTOR_BYTES);
+            .flush(DESCRIPTOR_BYTES, BASE_AREA_BYTES - DESCRIPTOR_BYTES);
         self.memory.barrier();
 
         let clock = if usb & USB_PHY_SELECT == 0 {
@@ -442,18 +481,22 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
 
     /// Whether the memory is large enough and every page where the
     /// controller can reach it, page-aligned there: a list's address must
-    /// be a multiple of 512, and a list is aligned only as far as its page.
-    fn check_memory(&self) -> Result<(), Error> {
+    /// be a multiple of 512, or 2048, and a list is aligned only as far as
+    /// its page. The pages past the base are the isochronous pool.
+    fn check_memory(&mut self) -> Result<(), Error> {
+        let pages =
+            (self.memory.len().min(AREA_BYTES) / PAGE).saturating_sub(BASE_AREA_BYTES / PAGE);
+        let used = BASE_AREA_BYTES + pages * PAGE;
         let aligned = |page: usize| {
             self.memory
                 .device_address(page)
                 .is_some_and(|address| (address as usize).is_multiple_of(PAGE))
         };
-        if self.memory.len() < AREA_BYTES || !(0..AREA_BYTES).step_by(PAGE).all(aligned) {
-            Err(Error::Memory)
-        } else {
-            Ok(())
+        if self.memory.len() < BASE_AREA_BYTES || !(0..used).step_by(PAGE).all(aligned) {
+            return Err(Error::Memory);
         }
+        self.pool = Buffers::first(pages);
+        Ok(())
     }
 
     /// The core's soft reset, which also stops every channel.
@@ -483,6 +526,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     fn size_fifos(&mut self) -> Result<(), Error> {
         let depth = self.read(GHWCFG3) >> FIFO_DEPTH_SHIFT;
         let (receive, non_periodic, periodic) = fifo_split(depth, self.channels);
+        self.periodic_bytes = periodic as usize * 4;
         self.write(GRXFSIZ, receive);
         self.write(GNPTXFSIZ, (non_periodic << 16) | receive);
         self.write(HPTXFSIZ, (periodic << 16) | (receive + non_periodic));
@@ -511,6 +555,11 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         for pipe in 0..MAX_PIPES {
             if self.pipes.get(pipe).copied().flatten().is_some() {
                 halted &= self.close(pipe);
+            }
+        }
+        for iso in 0..MAX_ISOS {
+            if self.isos.get(iso).copied().flatten().is_some() {
+                halted &= self.close_iso_channel(iso);
             }
         }
         let hcfg = self.read(HCFG);
@@ -794,7 +843,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         // Its channel runs before the frames ask for it, so one that will
         // not start is never scheduled.
         self.start_pipe(pipe, &state)?;
-        self.mark_frames(pipe_channel(pipe), true);
+        self.mark_frames(pipe_channel(pipe), true, 1);
         if let Some(slot) = self.pipes.get_mut(pipe) {
             *slot = Some(state);
         }
@@ -802,8 +851,10 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     }
 
     /// Put channel `channel`'s bit in every frame list entry, or take it out.
-    fn mark_frames(&mut self, channel: u32, on: bool) {
-        for frame in 0..FRAMES {
+    /// Put channel `channel`'s bit in every `every`th frame list entry, or
+    /// take it out.
+    fn mark_frames(&mut self, channel: u32, on: bool, every: usize) {
+        for frame in (0..FRAMES).step_by(every.max(1)) {
             let at = FRAME_LIST + frame * 4;
             let entry = self.memory.read32(at);
             let entry = if on {
@@ -853,7 +904,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     }
 
     fn close(&mut self, pipe: usize) -> bool {
-        self.mark_frames(pipe_channel(pipe), false);
+        self.mark_frames(pipe_channel(pipe), false, 1);
         let halted = self.halt_channel(pipe_channel(pipe));
         if let Some(slot) = self.pipes.get_mut(pipe) {
             *slot = None;
@@ -890,6 +941,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             if let Some(slot) = self.pipes.get_mut(pipe) {
                 *slot = Some(state);
             }
+        }
+        for iso in 0..MAX_ISOS {
+            self.reap_iso(iso);
         }
         Ok(())
     }
@@ -1115,5 +1169,46 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
 
     fn service(&mut self, receive: impl FnMut(Packet)) -> Result<(), Error> {
         Controller::service(self, receive)
+    }
+
+    fn open_iso(
+        &mut self,
+        target: &Target,
+        endpoint: &Endpoint,
+        inward: bool,
+    ) -> Result<usize, Error> {
+        Controller::open_iso(self, target, endpoint, inward)
+    }
+
+    fn iso_bytes(&self) -> usize {
+        ISO_BYTES
+    }
+
+    fn iso_transactions(&self) -> u16 {
+        3
+    }
+
+    fn iso_write(&mut self, iso: usize, packet: &[u8]) -> bool {
+        Controller::iso_write(self, iso, packet)
+    }
+
+    fn iso_room(&self, iso: usize) -> usize {
+        Controller::iso_room(self, iso)
+    }
+
+    fn iso_queued(&self, iso: usize) -> usize {
+        Controller::iso_queued(self, iso)
+    }
+
+    fn iso_read(&mut self, iso: usize, bytes: &mut [u8]) -> Option<usize> {
+        Controller::iso_read(self, iso, bytes)
+    }
+
+    fn iso_missed(&self, iso: usize) -> u32 {
+        Controller::iso_missed(self, iso)
+    }
+
+    fn close_iso(&mut self, iso: usize) {
+        Controller::close_iso(self, iso);
     }
 }
