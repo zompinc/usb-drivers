@@ -584,6 +584,21 @@ fn a_device_that_cannot_be_set_up_is_left_until_it_is_unplugged() {
 }
 
 #[test]
+fn a_device_that_cannot_be_set_up_does_not_answer_for_the_next_one() {
+    let (model, _, mouse, keyboard) = dk_board();
+    // The mouse, on port 1, set up first: left in its default state on an
+    // enabled port it would answer at address 0 beside the keyboard.
+    model.borrow_mut().devices[mouse].device_descriptor[7] = 7;
+    let mut bus = started(&model);
+    bus.poll();
+    let _ = outputs(&mut bus);
+    assert_ne!(model.borrow().devices[keyboard].address, 0);
+    assert_eq!(model.borrow().devices[mouse].address, 0);
+    let violations = &model.borrow().violations;
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
 fn the_controller_stops_and_gives_its_memory_back() {
     let b = board();
     assert!(b.bus.shutdown().is_ok());

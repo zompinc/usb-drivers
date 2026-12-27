@@ -731,11 +731,20 @@ impl Model {
     }
 
     /// The device answering `address`: reachable through enabled ports, and
-    /// for address 0 the one in its default state.
-    fn find(&self, address: u8) -> Option<usize> {
-        self.reachable()
+    /// for address 0 the one in its default state. Two that answer at once
+    /// garble each other on the wire: a violation.
+    fn find(&mut self, address: u8) -> Option<usize> {
+        let answering: Vec<usize> = self
+            .reachable()
             .into_iter()
-            .find(|&device| self.devices[device].address == address)
+            .filter(|&device| self.devices[device].address == address)
+            .collect();
+        if answering.len() > 1 {
+            self.violation(format!(
+                "devices {answering:?} all answer at address {address}"
+            ));
+        }
+        answering.first().copied()
     }
 
     fn reachable(&self) -> Vec<usize> {
@@ -1028,6 +1037,7 @@ impl Model {
         match feature {
             16 => state.connection_change = false,
             20 => state.reset_change = false,
+            1 => state.enabled = false,
             17..=19 => {}
             _ => return Err(()),
         }
