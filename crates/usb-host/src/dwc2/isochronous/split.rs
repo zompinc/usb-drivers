@@ -6,9 +6,11 @@
 //! A start-split carries at most [`SPLIT_BYTES`]: a larger packet, such as
 //! 1 ms of 48 kHz stereo (192 bytes), goes in parts in microframes one
 //! after the other -- the first, those between, the last -- each one the
-//! driver starts when the one before it is done. A packet begins at the
-//! first service due for it whose next microframe leaves room for all its
-//! parts by microframe [`LAST_PART`]; a part that would be late, the
+//! driver starts when the one before it is done. A packet begins in
+//! microframe [`FIRST_PART`] of its frame, or the first after it a service
+//! comes in time for, if that leaves room for all its parts by microframe
+//! [`LAST_PART`] (a packet of more than three parts begins earlier, to
+//! fit); a part that would be late, the
 //! service having come too late for it, ends the packet there, and it
 //! counts as missed. A packet with no room left in its frame slips to the
 //! next one, once, and after that is dropped as missed; a part's channel
@@ -34,8 +36,18 @@ use crate::{Clock, Dma, Registers};
 pub(super) const SPLIT_BYTES: usize = 188;
 /// The largest full-speed isochronous packet.
 pub(super) const FULL_BYTES: usize = 1023;
+/// The microframe a packet's first part goes in, if it has room for all
+/// its parts from there: after an interrupt pipe's start-split, in
+/// microframes 0 to `LAST_START`, which a translator must not get in the
+/// same microframe. A packet of more than three parts starts earlier.
+pub(in crate::dwc2) const FIRST_PART: u32 = 3;
 /// The last microframe of a frame a part goes in.
 const LAST_PART: u32 = 5;
+
+const _: () = assert!(
+    super::super::buffered::LAST_START < FIRST_PART,
+    "an interrupt start-split goes before the isochronous parts"
+);
 /// Microframes past its own a part's channel may go on running before it
 /// is disabled: it was not run, and the packet is missed.
 const PART_PATIENCE: u32 = 2;
@@ -155,7 +167,12 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         if gap < state.step {
             return;
         }
-        if (next & 7) + parts(length) > LAST_PART + 1 {
+        let parts = parts(length);
+        // Not yet: it starts in its own microframe.
+        if next & 7 < FIRST_PART.min((LAST_PART + 1).saturating_sub(parts)) {
+            return;
+        }
+        if (next & 7) + parts > LAST_PART + 1 {
             // No room left in this frame: it slips to the next, once; one
             // that slipped already is dropped.
             match state.slipped {

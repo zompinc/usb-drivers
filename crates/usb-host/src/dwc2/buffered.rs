@@ -18,9 +18,13 @@
 //! other at once. An interrupt pipe moves on at each [`Controller::service`]:
 //! a start-split goes in microframes 0 to [`LAST_START`] of a frame, so its
 //! complete-splits, two to four microframes later as the translator's
-//! budget has them, fall in the same frame; one the frame has passed by is
-//! dropped. A pipe is polled once a frame, a NAK or not: the translator's
-//! periodic budget has room for one, beside the other endpoints behind it.
+//! budget has them, fall in the same frame; one whose frame ends first is
+//! dropped, and no complete-split goes past it. A pipe is polled once a
+//! frame, a NAK or not: the translator's periodic budget has room for one,
+//! beside the other endpoints behind it. Its start-split keeps out of the
+//! microframes an isochronous packet's parts go in, from
+//! [`FIRST_PART`](super::isochronous): a translator that takes both in one
+//! microframe garbles the isochronous packet, with nothing to say so.
 //!
 //! So such a pipe needs [`Controller::service`] every microframe or two
 //! (125 to 250 us): a start-split, its complete-split and the report each
@@ -59,8 +63,9 @@ const CH_NAK: u32 = 1 << 4;
 const CH_ACK: u32 = 1 << 5;
 const CH_NYET: u32 = 1 << 6;
 const CH_TOGGLE: u32 = 1 << 10;
-/// The last microframe of a frame an interrupt start-split goes in.
-pub(super) const LAST_START: u32 = 4;
+/// The last microframe of a frame an interrupt start-split goes in: before
+/// the isochronous parts' first.
+pub(super) const LAST_START: u32 = 2;
 /// Transaction errors a split control packet takes before it fails.
 const SPLIT_TRIES: u32 = 3;
 
@@ -352,12 +357,14 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                 let left = (size & SIZE_MASK) as usize;
                 receive(self.read_packet(pipe, 0, state.length.saturating_sub(left)));
             }
-            Outcome::Started => self.complete_split(pipe, state, frame),
             // While the frame lasts; past it the translator has dropped it.
             // A NYET with no split is no answer at all.
-            Outcome::Again if state.split != 0 && self.frame_now() >> 3 == frame => {
+            Outcome::Started | Outcome::Again
+                if state.split != 0 && self.next_frame() >> 3 == frame =>
+            {
                 self.complete_split(pipe, state, frame);
             }
+            Outcome::Started => {}
             Outcome::Again | Outcome::Restart | Outcome::Missed => {}
             Outcome::Failed(error) => {
                 state.halts += 1;
