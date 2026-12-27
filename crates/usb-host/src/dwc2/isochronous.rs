@@ -52,9 +52,9 @@
 
 use super::{
     BASE_AREA_BYTES, CH_ALL, CH_HALTED, CHAR_ENABLE, CHAR_TRANSACTIONS_MASK,
-    CHAR_TRANSACTIONS_SHIFT, Controller, DESC_ACTIVE, DESC_BUFFER, DESC_STATUS_MASK,
-    DESC_STATUS_SHIFT, DESCRIPTOR, Error, FIRST_ISO_LIST, HCCHAR, HCINT, HFNUM, MAX_PIPES,
-    NTD_SHIFT, PAGE, PID_DATA0, PID_SHIFT, TYPE_ISOCHRONOUS, channel_character, refuse_split,
+    CHAR_TRANSACTIONS_SHIFT, COUNTER_BITS, COUNTER_MASK, Controller, DESC_ACTIVE, DESC_BUFFER,
+    DESC_STATUS_MASK, DESC_STATUS_SHIFT, DESCRIPTOR, Error, FIRST_ISO_LIST, HCCHAR, HCINT,
+    MAX_PIPES, Mode, NTD_SHIFT, PAGE, PID_DATA0, PID_SHIFT, TYPE_ISOCHRONOUS, channel_character,
 };
 use crate::host::{Endpoint, ISO_BYTES, Target};
 use crate::iso::{Buffers, Held, Schedule, Stream, gone_by};
@@ -94,11 +94,6 @@ const FULL_LEAD: usize = 2;
 /// ahead as a list's round.
 const HIGH_MAX_INTERVAL: u8 = 8;
 const FULL_MAX_INTERVAL: u8 = 6;
-/// `HFNUM` reads after the first, at most, waiting for two that agree.
-const HFNUM_READS: usize = 4;
-/// The bits of `HFNUM`'s (micro)frame number.
-const COUNTER_BITS: u32 = 14;
-const COUNTER_MASK: u32 = (1 << COUNTER_BITS) - 1;
 /// An isochronous descriptor's bytes: asked for, and once done not moved.
 const DESC_ISO_BYTES_MASK: u32 = 0xFFF;
 /// What a buffer is rounded up to: the largest cache line it may sit in
@@ -222,7 +217,11 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         endpoint: &Endpoint,
         inward: bool,
     ) -> Result<usize, Error> {
-        refuse_split(target.speed, target.translator)?;
+        // Buffer DMA mode has none yet; descriptor DMA mode cannot split.
+        if self.mode == Mode::Buffer {
+            return Err(Error::Unsupported);
+        }
+        self.refuse_split(target)?;
         let high = match target.speed {
             Speed::High => true,
             Speed::Full => false,
@@ -355,7 +354,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         };
         self.mark_frames(channel, true, every);
         self.top_up(iso, state);
-        if let Err(error) = self.start_channel(channel, state.character, state.size, iso_list(iso))
+        if let Err(error) =
+            self.start_channel(channel, state.character, 0, state.size, iso_list(iso))
         {
             self.mark_frames(channel, false, 1);
             return Err(error);
@@ -386,22 +386,6 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         }
     }
 
-    /// The (micro)frame the controller is in: `HFNUM` read until two reads
-    /// agree, as on the ESP32-P4 one now and then comes out two microframes
-    /// ahead, and a packet would be taken for missed while its descriptor
-    /// is still due.
-    fn iso_now(&self) -> u32 {
-        let mut last = self.read(HFNUM) & COUNTER_MASK;
-        for _ in 0..HFNUM_READS {
-            let now = self.read(HFNUM) & COUNTER_MASK;
-            if now == last {
-                break;
-            }
-            last = now;
-        }
-        last
-    }
-
     /// Queue IN requests on `iso` until its capacity is, or no buffer is
     /// free.
     fn top_up(&mut self, iso: usize, state: &mut Iso) {
@@ -426,7 +410,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         length: usize,
     ) -> Result<(), Error> {
         // The first the controller is surely not reading, on the interval.
-        let soonest = (self.iso_now() + state.lead()).next_multiple_of(state.step) & COUNTER_MASK;
+        let soonest = (self.frame_now() + state.lead()).next_multiple_of(state.step) & COUNTER_MASK;
         let (at, missed) = state.schedule.place(soonest, state.stream.len());
         if missed {
             state.stream.miss();
@@ -468,7 +452,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let halted = self.read_channel(channel, HCINT) & CH_HALTED != 0;
         // The descriptors, after the halt that may say the last is done.
         self.memory.barrier();
-        let now = self.iso_now();
+        let now = self.frame_now();
         let furthest = u32::try_from(state.list).unwrap_or(u32::MAX);
         let list = furthest.max(1);
         while let Some(packet) = state.stream.oldest() {
@@ -519,7 +503,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             self.clear_list(iso, &state);
             state.schedule = Schedule::new(state.step, COUNTER_BITS);
             self.top_up(iso, &mut state);
-            let _ = self.start_channel(channel, state.character, state.size, iso_list(iso));
+            let _ = self.start_channel(channel, state.character, 0, state.size, iso_list(iso));
         } else {
             self.top_up(iso, &mut state);
         }

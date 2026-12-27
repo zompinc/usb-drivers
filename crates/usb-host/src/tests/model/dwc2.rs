@@ -1,6 +1,7 @@
-//! A model of a DWC2 core as a host in descriptor DMA mode, over the same
-//! devices as the EHCI model's, on its one root port. Its identity and
-//! build registers are an ESP32-P4's high-speed core's, as read on a board.
+//! A model of a DWC2 core as a host, in descriptor DMA mode or buffer DMA
+//! mode, over the same devices as the EHCI model's, on its one root port.
+//! Its identity and build registers are an ESP32-P4's high-speed core's, as
+//! read on a board.
 //!
 //! Time runs in microframes. A control or bulk channel runs its descriptor
 //! list in the microframe after it is enabled; a periodic channel runs one
@@ -12,18 +13,39 @@
 //! descriptor the (micro)frame number picks from its list, and passes over
 //! one not active; it never halts on its own.
 //!
+//! In buffer DMA mode a channel runs its one transfer and halts: a control
+//! one in the microframe after it is enabled, an interrupt one in the next
+//! (micro)frame of the parity `HCCHAR` asks for. A device behind a
+//! high-speed hub is reached through the hub's transaction translator: a
+//! start-split hands it the transaction, which the device answers at once,
+//! and halts with an ACK; a complete-split collects the answer from the
+//! next microframe on (an interrupt one's from the second, as a
+//! translator's budget has it, and [`Dwc2::translator_delay`] later), and
+//! halts with NYET before then. An interrupt answer not collected in its
+//! frame is dropped, as a translator drops it, with the report in it; the
+//! device, which the translator acknowledged, has moved its toggle on, so
+//! its next report comes at a toggle the host does not expect and is
+//! thrown away, which brings the two back in step.
+//!
 //! What it checks as it goes, and records in [`Dwc2::violations`], is what
 //! a real core would silently get wrong:
 //!
-//! * a channel enabled before the core is in host mode, with DMA or
-//!   descriptor DMA off, with a split, a list not 512-byte aligned or
-//!   outside the uncached part, or while it runs;
+//! * a channel enabled before the core is in host mode, with DMA off, or
+//!   while it runs; in descriptor DMA mode with a split, or a list not
+//!   512-byte aligned or outside the uncached part; in buffer DMA mode on a
+//!   buffer not word-aligned;
+//! * a split to the wrong hub or port, or of part of a payload, a split
+//!   asking for more than a packet, an interrupt start-split past
+//!   microframe 4 (its complete-splits would fall in the next frame), and
+//!   a complete-split with no start-split before it, and `HCSPLT` set
+//!   without its enable;
 //! * `HPRT0` written with its enable set, which turns the port off;
 //! * a root port reset held less than 10 ms;
 //! * a SETUP that is not eight bytes, an IN descriptor that is not whole
 //!   packets, a status stage the wrong way, and a data toggle the device
 //!   does not expect;
-//! * a full- or low-speed device reached through a hub, which needs a split;
+//! * a full- or low-speed device reached through a hub without a split, or
+//!   a high-speed one with one;
 //! * an isochronous list not of 256 descriptors (64 at full speed), a
 //!   high-speed one not 2048-byte aligned, a descriptor made active less
 //!   than two microframes (a frame at full speed) before its own, and one
@@ -67,6 +89,10 @@ const INT_STALL: u32 = 1 << 3;
 const INT_BABBLE: u32 = 1 << 8;
 const INT_TRANSACTION: u32 = 1 << 7;
 const INT_COMPLETE: u32 = 1 << 0;
+const INT_NAK: u32 = 1 << 4;
+const INT_ACK: u32 = 1 << 5;
+const INT_NYET: u32 = 1 << 6;
+const INT_TOGGLE: u32 = 1 << 10;
 const INT_NO_DESCRIPTOR: u32 = 1 << 11;
 
 const DESC_ACTIVE: u32 = 1 << 31;
@@ -93,6 +119,32 @@ struct Channel {
     index: u32,
     /// Asked to halt, which it does at the end of the microframe.
     halting: bool,
+}
+
+/// What a device said to a transfer, in buffer DMA mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Answer {
+    /// It sent these bytes.
+    In(Vec<u8>),
+    /// It took what was sent.
+    Out,
+    Nak,
+    Stall,
+    /// It did not answer.
+    Error,
+    /// It sent a packet at a toggle the host does not expect, which the
+    /// host throws away.
+    Mismatch,
+}
+
+/// A start-split a translator holds: when it came, the device and
+/// endpoint it went to, and the answer.
+#[derive(Clone, Debug)]
+struct Pending {
+    at: u64,
+    device: usize,
+    endpoint: u8,
+    answer: Answer,
 }
 
 /// The root port.
@@ -158,6 +210,26 @@ pub(in crate::tests) struct Dwc2 {
     /// Pass over this many of the next active isochronous descriptors, as a
     /// core too busy for them: they stay active.
     pub(in crate::tests) iso_skip: usize,
+    /// Each channel's start-split a translator holds.
+    splits: BTreeMap<usize, Pending>,
+    /// Microframes a translator takes past its least before a
+    /// complete-split finds its answer.
+    pub(in crate::tests) translator_delay: u64,
+    /// In buffer DMA mode, the toggle a control transfer's next data packet
+    /// must have, the IN data stage the device has yet to send, and the OUT
+    /// one it has taken.
+    control_pid: u32,
+    staged: Vec<u8>,
+    taken: Vec<u8>,
+    /// Start-splits run.
+    pub(in crate::tests) start_splits: u32,
+    /// Halt this many of the next interrupt transactions with NYET, as no
+    /// device should.
+    pub(in crate::tests) nyet_next: u32,
+    /// Interrupt endpoints whose report a translator dropped: each has
+    /// moved its toggle on, and its next report is one the host does not
+    /// expect.
+    out_of_step: std::collections::BTreeSet<(usize, u8)>,
 }
 
 pub(in crate::tests) type Shared = Rc<RefCell<Dwc2>>;
@@ -201,6 +273,14 @@ impl Dwc2 {
             hfnum_jumps: core::cell::Cell::new(0),
             jumped_at: core::cell::Cell::new(u64::MAX),
             iso_skip: 0,
+            splits: BTreeMap::new(),
+            translator_delay: 0,
+            control_pid: PID_DATA1,
+            staged: Vec::new(),
+            taken: Vec::new(),
+            start_splits: 0,
+            nyet_next: 0,
+            out_of_step: std::collections::BTreeSet::new(),
         }))
     }
 
@@ -510,17 +590,20 @@ impl Dwc2 {
         if self.ahb & (1 << 5) == 0 {
             problems.push("with DMA off");
         }
-        if self.hcfg & (1 << 23) == 0 {
-            problems.push("with descriptor DMA off");
-        }
-        if channel.split != 0 {
-            problems.push("with a split, which descriptor DMA cannot do");
-        }
-        if list & 0x1FF != 0 {
-            problems.push("on a list not 512-byte aligned");
-        }
-        if self.area.offset(list) >= DESCRIPTOR_BYTES {
-            problems.push("on a list in the cached part");
+        if self.buffer_mode() {
+            if list & 3 != 0 {
+                problems.push("on a buffer not word-aligned");
+            }
+        } else {
+            if channel.split != 0 {
+                problems.push("with a split, which descriptor DMA cannot do");
+            }
+            if list & 0x1FF != 0 {
+                problems.push("on a list not 512-byte aligned");
+            }
+            if self.area.offset(list) >= DESCRIPTOR_BYTES {
+                problems.push("on a list in the cached part");
+            }
         }
         if (channel.character >> 20) & 3 == 0 {
             problems.push("with no transactions a frame");
@@ -559,14 +642,18 @@ impl Dwc2 {
         if self.wedged {
             return;
         }
-        if self.port.enabled && self.hcfg & (1 << 26) != 0 {
-            self.run_periodic();
-        }
-        for n in 0..CHANNELS {
-            let channel = self.channels[n];
-            let kind = (channel.character >> 18) & 3;
-            if channel.running && !channel.halting && (kind == 0 || kind == 2) {
-                self.run_list(n);
+        if self.buffer_mode() {
+            self.run_buffered();
+        } else {
+            if self.port.enabled && self.hcfg & (1 << 26) != 0 {
+                self.run_periodic();
+            }
+            for n in 0..CHANNELS {
+                let channel = self.channels[n];
+                let kind = (channel.character >> 18) & 3;
+                if channel.running && !channel.halting && (kind == 0 || kind == 2) {
+                    self.run_list(n);
+                }
             }
         }
         for n in 0..CHANNELS {
@@ -711,6 +798,16 @@ impl Dwc2 {
         Some(device)
     }
 
+    /// The toggle channel `n`'s transfer starts at.
+    fn pid(&self, n: usize) -> u32 {
+        (self.channels[n].size >> 29) & 3
+    }
+
+    /// The bytes channel `n`'s transfer asks for, in buffer DMA mode.
+    fn asked(&self, n: usize) -> usize {
+        (self.channels[n].size & 0x7_FFFF) as usize
+    }
+
     fn packet(&self, n: usize) -> usize {
         (self.channels[n].character & 0x7FF) as usize
     }
@@ -750,23 +847,32 @@ impl Dwc2 {
         }
     }
 
+    /// A SETUP of `asked` bytes in `buffer` to `device` on channel `n`:
+    /// whether the device took it rather than stalling.
+    fn setup(&mut self, n: usize, device: usize, buffer: u32, asked: usize) -> bool {
+        self.transfers += 1;
+        if asked != 8 || self.inward(n) {
+            self.violation(format!("a SETUP of {asked} bytes"));
+        }
+        let bytes = self.area.read_buffer(buffer, 8, &mut self.violations);
+        let setup: [u8; 8] = bytes.try_into().expect("eight bytes");
+        let packet = self.packet(n);
+        self.transfer = self
+            .world
+            .begin_control(device, setup, packet, &mut self.violations);
+        self.transfer.is_some()
+    }
+
     fn run_control(&mut self, n: usize, device: usize, at: u32, status: u32) {
         let asked = (status & DESC_BYTES) as usize;
         let buffer = self.area.read32(at + 4);
-        let pid = (self.channels[n].size >> 29) & 3;
+        let pid = self.pid(n);
         let inward = self.inward(n);
         if status & DESC_SETUP != 0 {
-            self.transfers += 1;
-            if asked != 8 || pid != PID_SETUP || inward {
-                self.violation(format!("a SETUP of {asked} bytes, PID {pid}"));
+            if pid != PID_SETUP {
+                self.violation(format!("a SETUP at PID {pid}"));
             }
-            let bytes = self.area.read_buffer(buffer, 8, &mut self.violations);
-            let setup: [u8; 8] = bytes.try_into().expect("eight bytes");
-            let packet = self.packet(n);
-            self.transfer = self
-                .world
-                .begin_control(device, setup, packet, &mut self.violations);
-            let stalled = self.transfer.is_none();
+            let stalled = !self.setup(n, device, buffer, asked);
             self.retire(n, at, status, 0, stalled);
             if stalled {
                 self.halt(n, INT_STALL);
@@ -910,46 +1016,356 @@ impl Dwc2 {
         };
         let asked = (status & DESC_BYTES) as usize;
         self.check_whole(n, asked);
-        let Some(device) = self
-            .device_of(n)
-            .filter(|&d| self.world.devices[d].configured != 0)
-        else {
-            self.retire(n, at, status, asked, true);
-            self.halt(n, INT_TRANSACTION);
-            return;
+        let answer = match self.device_of(n) {
+            Some(device) => self.interrupt_answer(n, device),
+            None => Answer::Error,
         };
+        match answer {
+            Answer::In(report) => {
+                let size = &mut self.channels[n].size;
+                *size = (*size & !(3 << 29)) | (toggled(*size >> 29 & 3) << 29);
+                let buffer = self.area.read32(at + 4);
+                let moved = report.len().min(asked);
+                self.area
+                    .write_buffer(buffer, &report[..moved], &mut self.violations);
+                self.retire(n, at, status, asked - moved, false);
+            }
+            Answer::Stall => {
+                self.retire(n, at, status, asked, true);
+                self.halt(n, INT_STALL);
+            }
+            Answer::Error => {
+                self.retire(n, at, status, asked, true);
+                self.halt(n, INT_TRANSACTION);
+            }
+            Answer::Nak | Answer::Out | Answer::Mismatch => {}
+        }
+    }
+
+    /// What `device` says to an IN on interrupt channel `n`, at the toggle
+    /// the channel asks with.
+    fn interrupt_answer(&mut self, n: usize, device: usize) -> Answer {
+        if self.world.devices[device].configured == 0 {
+            return Answer::Error;
+        }
         let endpoint = ((self.channels[n].character >> 11) & 0xF) as u8;
         if self.stall_next > 0 || self.world.devices[device].stall_interrupts {
             self.stall_next = self.stall_next.saturating_sub(1);
             // The device's endpoint is halted; clearing it starts at DATA0.
             let _ = self.toggles.insert((device, endpoint), PID_DATA0);
-            self.retire(n, at, status, asked, true);
-            self.halt(n, INT_STALL);
-            return;
+            return Answer::Stall;
         }
         let Some(report) = self.world.next_report(device, endpoint) else {
-            return;
+            return Answer::Nak;
         };
-        let pid = (self.channels[n].size >> 29) & 3;
+        let pid = self.pid(n);
         let expected = *self.toggles.entry((device, endpoint)).or_insert(PID_DATA0);
-        if pid != expected {
+        let _ = self.toggles.insert((device, endpoint), toggled(expected));
+        if pid == expected {
+            Answer::In(report)
+        } else if self.out_of_step.remove(&(device, endpoint)) {
+            Answer::Mismatch
+        } else {
             self.violation(format!(
                 "channel {n}: an IN at PID {pid}, the device sends {expected}"
             ));
+            Answer::In(report)
         }
-        let next = if expected == PID_DATA0 {
-            PID_DATA1
+    }
+
+    // -----------------------------------------------------------------------
+    // Buffer DMA mode
+    // -----------------------------------------------------------------------
+
+    fn buffer_mode(&self) -> bool {
+        self.hcfg & (1 << 23) == 0
+    }
+
+    /// Each running channel's transfer: a control one now, an interrupt one
+    /// if this (micro)frame has the parity it asks for.
+    fn run_buffered(&mut self) {
+        let high = self.high_speed();
+        let count = if high {
+            self.microframes
         } else {
-            PID_DATA0
+            self.microframes / 8
         };
-        let _ = self.toggles.insert((device, endpoint), next);
-        let size = &mut self.channels[n].size;
-        *size = (*size & !(3 << 29)) | (next << 29);
-        let buffer = self.area.read32(at + 4);
-        let moved = report.len().min(asked);
-        self.area
-            .write_buffer(buffer, &report[..moved], &mut self.violations);
-        self.retire(n, at, status, asked - moved, false);
+        for n in 0..CHANNELS {
+            let channel = self.channels[n];
+            if !channel.running || channel.halting {
+                continue;
+            }
+            let periodic = match (channel.character >> 18) & 3 {
+                0 => false,
+                3 => true,
+                _ => continue,
+            };
+            if periodic {
+                let odd = channel.character & (1 << 29) != 0;
+                if !self.port.enabled
+                    || (!high && !self.microframes.is_multiple_of(8))
+                    || (count % 2 == 1) != odd
+                {
+                    continue;
+                }
+            }
+            self.run_buffered_channel(n, periodic);
+        }
+    }
+
+    fn run_buffered_channel(&mut self, n: usize, periodic: bool) {
+        let split = self.channels[n].split;
+        if split != 0 && split & (1 << 31) == 0 {
+            self.violation(format!("channel {n}: HCSPLT {split:#x} without its enable"));
+        }
+        if periodic && split == 0 && self.nyet_next > 0 {
+            self.nyet_next -= 1;
+            return self.halt(n, INT_NYET);
+        }
+        // A complete-split is the translator's to answer, from what it
+        // holds: the device may answer to another address by now.
+        if split & (1 << 31) != 0 && split & (1 << 16) != 0 {
+            return self.complete_split(n, periodic);
+        }
+        let Some(device) = self.split_device(n) else {
+            return self.halt(n, INT_TRANSACTION);
+        };
+        if split & (1 << 31) == 0 {
+            let answer = self.answer(n, device, periodic);
+            self.finish(n, answer);
+        } else {
+            self.start_split(n, device, periodic);
+        }
+    }
+
+    /// The device channel `n` reaches, checked for its speed and for a
+    /// split that goes through its hub's translator, or none.
+    fn split_device(&mut self, n: usize) -> Option<usize> {
+        let character = self.channels[n].character;
+        let split = self.channels[n].split;
+        let address = ((character >> 22) & 0x7F) as u8;
+        let device = self.world.find(address)?;
+        let speed = self.world.devices[device].speed;
+        if (character & (1 << 17) != 0) != (speed == Speed::Low) {
+            self.violation(format!("channel {n} for a device of another speed"));
+        }
+        let translator = if speed == Speed::High {
+            None
+        } else {
+            self.world.translator(device)
+        };
+        match (translator, split & (1 << 31) != 0) {
+            (None, false) => Some(device),
+            (None, true) => {
+                self.violation(format!("channel {n}: a split to a device that needs none"));
+                None
+            }
+            (Some(_), false) => {
+                self.violation(format!(
+                    "channel {n} to a {speed:?} device behind a hub, with no split"
+                ));
+                None
+            }
+            (Some((hub, port)), true) => {
+                let asked = (((split >> 7) & 0x7F) as u8, (split & 0x7F) as u8);
+                if asked != (hub, port) {
+                    self.violation(format!(
+                        "channel {n}: a split to hub {} port {}, the device is behind {hub} port {port}",
+                        asked.0, asked.1
+                    ));
+                }
+                if (split >> 14) & 3 != 3 {
+                    self.violation(format!("channel {n}: a split of part of a payload"));
+                }
+                Some(device)
+            }
+        }
+    }
+
+    /// What `device` says to channel `n`'s transfer.
+    fn answer(&mut self, n: usize, device: usize, periodic: bool) -> Answer {
+        let size = self.channels[n].size;
+        let asked = self.asked(n);
+        if (size >> 19) & 0x3FF == 0 {
+            self.violation(format!("channel {n}: a transfer of no packets"));
+        }
+        if self.inward(n) {
+            self.check_whole(n, asked);
+        }
+        if periodic {
+            self.interrupt_answer(n, device)
+        } else {
+            self.control_answer(n, device, asked)
+        }
+    }
+
+    /// What `device` says to a control transfer of `asked` bytes, a stage
+    /// or a packet of one.
+    fn control_answer(&mut self, n: usize, device: usize, asked: usize) -> Answer {
+        let buffer = self.channels[n].dma;
+        let packet = self.packet(n).max(1);
+        let pid = self.pid(n);
+        let inward = self.inward(n);
+        if pid == PID_SETUP {
+            self.control_pid = PID_DATA1;
+            self.staged.clear();
+            self.taken.clear();
+            return if self.setup(n, device, buffer, asked) {
+                Answer::Out
+            } else {
+                Answer::Stall
+            };
+        }
+        let Some(transfer) = self.transfer else {
+            self.violation(format!(
+                "channel {n}: a control packet with no SETUP before it"
+            ));
+            return Answer::Error;
+        };
+        if transfer.length > 0 && inward == transfer.inward {
+            if pid != self.control_pid {
+                self.violation(format!(
+                    "a data packet at PID {pid}, the device expects {}",
+                    self.control_pid
+                ));
+            }
+            let (answer, moved) = if inward {
+                if !transfer.data_done {
+                    self.staged = self.world.control_in(device, transfer.length);
+                }
+                let bytes: Vec<u8> = self.staged.drain(..asked.min(self.staged.len())).collect();
+                let moved = bytes.len();
+                (Answer::In(bytes), moved)
+            } else {
+                let bytes = self.area.read_buffer(buffer, asked, &mut self.violations);
+                self.taken.extend(bytes);
+                (Answer::Out, asked)
+            };
+            if let Some(transfer) = &mut self.transfer {
+                transfer.data_done = true;
+            }
+            if moved.div_ceil(packet).max(1) % 2 == 1 {
+                self.control_pid = toggled(self.control_pid);
+            }
+            return answer;
+        }
+        if pid != PID_DATA1 {
+            self.violation(format!("a status stage at PID {pid}"));
+        }
+        if !self.taken.is_empty() {
+            let bytes = core::mem::take(&mut self.taken);
+            self.world.control_out(device, bytes);
+        }
+        let moved = if inward { 0 } else { asked };
+        let transfer = self.transfer.take();
+        self.world
+            .end_control(device, transfer, inward, moved, &mut self.violations);
+        if inward {
+            Answer::In(Vec::new())
+        } else {
+            Answer::Out
+        }
+    }
+
+    /// Halt channel `n` on `answer`, its buffer, bytes left and toggle as
+    /// the core leaves them.
+    fn finish(&mut self, n: usize, answer: Answer) {
+        let size = self.channels[n].size;
+        let asked = self.asked(n);
+        let packet = self.packet(n).max(1);
+        let moved = match answer {
+            Answer::In(bytes) => {
+                let moved = bytes.len().min(asked);
+                if moved > 0 {
+                    let buffer = self.channels[n].dma;
+                    self.area
+                        .write_buffer(buffer, &bytes[..moved], &mut self.violations);
+                }
+                moved
+            }
+            Answer::Out => asked,
+            Answer::Nak => return self.halt(n, INT_NAK),
+            Answer::Stall => return self.halt(n, INT_STALL),
+            Answer::Error => return self.halt(n, INT_TRANSACTION),
+            Answer::Mismatch => return self.halt(n, INT_TOGGLE),
+        };
+        let mut pid = self.pid(n);
+        if moved.div_ceil(packet).max(1) % 2 == 1 {
+            pid = toggled(pid);
+        }
+        self.channels[n].size =
+            (size & !(0x7_FFFF | (3 << 29))) | (pid << 29) | (asked - moved) as u32;
+        self.halt(n, INT_COMPLETE);
+    }
+
+    /// A start-split: the translator takes the transaction, which the
+    /// device answers, and holds the answer.
+    fn start_split(&mut self, n: usize, device: usize, periodic: bool) {
+        self.start_splits += 1;
+        let size = self.channels[n].size;
+        let (asked, packets) = (self.asked(n), (size >> 19) & 0x3FF);
+        if packets != 1 || asked > self.packet(n) {
+            self.violation(format!(
+                "channel {n}: a split of {asked} bytes in {packets} packets"
+            ));
+        }
+        let microframe = self.microframes % 8;
+        if periodic && microframe > 4 {
+            self.violation(format!(
+                "channel {n}: an interrupt start-split in microframe {microframe}"
+            ));
+        }
+        let answer = self.answer(n, device, periodic);
+        let endpoint = ((self.channels[n].character >> 11) & 0xF) as u8;
+        let _ = self.splits.insert(
+            n,
+            Pending {
+                at: self.microframes,
+                device,
+                endpoint,
+                answer,
+            },
+        );
+        self.halt(n, INT_ACK);
+    }
+
+    /// A complete-split: NYET until the translator has the answer, which an
+    /// interrupt one keeps only until its frame ends.
+    fn complete_split(&mut self, n: usize, periodic: bool) {
+        let Some(pending) = self.splits.get(&n) else {
+            self.violation(format!("channel {n}: a complete-split with no start-split"));
+            return self.halt(n, INT_TRANSACTION);
+        };
+        let at = pending.at;
+        if periodic && self.microframes / 8 != at / 8 {
+            // Dropped: a report in it is lost, the device's toggle moved on.
+            if matches!(pending.answer, Answer::In(_)) {
+                let _ = self.out_of_step.insert((pending.device, pending.endpoint));
+            }
+            let _ = self.splits.remove(&n);
+            return self.halt(n, INT_NYET);
+        }
+        let least = if periodic { 2 } else { 1 };
+        if self.microframes < at + least + self.translator_delay {
+            return self.halt(n, INT_NYET);
+        }
+        let asked = self.asked(n);
+        if !self.inward(n) && asked != 0 {
+            self.violation(format!(
+                "channel {n}: an OUT complete-split carrying {asked} bytes"
+            ));
+        }
+        let answer = self.splits.remove(&n).map_or(Answer::Error, |p| p.answer);
+        self.finish(n, answer);
+    }
+}
+
+/// The data toggle after `pid`.
+const fn toggled(pid: u32) -> u32 {
+    if pid == PID_DATA0 {
+        PID_DATA1
+    } else {
+        PID_DATA0
     }
 }
 
