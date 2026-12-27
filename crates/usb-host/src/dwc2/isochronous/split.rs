@@ -21,7 +21,10 @@
 
 use super::super::buffered::{CHAR_ODD_FRAME, Outcome, SPLIT_ALL, outcome, transfer_size};
 use super::{Iso, Queued, iso_channel};
-use crate::dwc2::{CH_ALL, CH_HALTED, COUNTER_MASK, Controller, Error, HCINT, PID_DATA0};
+use crate::dwc2::{
+    CH_ALL, CH_HALTED, CHAR_DISABLE, CHAR_ENABLE, COUNTER_MASK, Controller, Error, HCCHAR, HCINT,
+    PID_DATA0,
+};
 use crate::{Clock, Dma, Registers};
 
 /// The most one start-split carries.
@@ -30,20 +33,29 @@ pub(super) const SPLIT_BYTES: usize = 188;
 pub(super) const FULL_BYTES: usize = 1023;
 /// The last microframe of a frame a part goes in.
 const LAST_PART: u32 = 5;
+/// Microframes past its own a part's channel may go on running before it
+/// is disabled: it was not run, and the packet is missed.
+const PART_PATIENCE: u32 = 2;
+
+const _: () = assert!(
+    SPLIT_BYTES.is_multiple_of(4),
+    "each part starts on a word, as buffer DMA needs"
+);
 /// `HCSPLT`'s part of the payload: in the middle, the last, the first, or
 /// all of it.
 const PART_MIDDLE: u32 = 0;
 const PART_END: u32 = 1 << 14;
 const PART_BEGIN: u32 = 2 << 14;
 
-/// A packet going out: its buffer and bytes, those sent, and the
-/// microframe its last part was started for.
+/// A packet going out: its buffer and bytes, those sent, the microframe
+/// its last part was started for, and whether its channel was disabled.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Sending {
     slot: u16,
     length: u16,
     sent: u16,
     at: u32,
+    disabled: bool,
 }
 
 /// Queue a packet of `length` bytes in buffer `slot` on `state`, to go
@@ -74,6 +86,17 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         if let Some(sending) = state.sending {
             let interrupts = self.read_channel(channel, HCINT);
             if interrupts & CH_HALTED == 0 {
+                // Never run: disable it, without waiting, and take the halt
+                // at a later service; its buffer is kept until then.
+                let late = self.frame_now().wrapping_sub(sending.at) & COUNTER_MASK;
+                if !sending.disabled && (PART_PATIENCE..COUNTER_MASK / 2).contains(&late) {
+                    let character = self.read_channel(channel, HCCHAR);
+                    self.write_channel(channel, HCCHAR, character | CHAR_ENABLE | CHAR_DISABLE);
+                    state.sending = Some(Sending {
+                        disabled: true,
+                        ..sending
+                    });
+                }
                 return;
             }
             self.write_channel(channel, HCINT, CH_ALL);
@@ -119,20 +142,31 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let length = usize::from(packet.length);
         let next = self.next_frame();
         let frame = next >> 3;
-        if (next & 7) + parts(length) - 1 > LAST_PART {
+        let frames = COUNTER_MASK >> 3;
+        // The frame the last packet went (or was dropped) in; the first is
+        // due at once.
+        let last = *state
+            .last
+            .get_or_insert(frame.wrapping_sub(state.step) & frames);
+        let gap = frame.wrapping_sub(last) & frames;
+        if gap < state.step {
             return;
         }
-        let frames = COUNTER_MASK >> 3;
-        if let Some(last) = state.last {
-            let gap = frame.wrapping_sub(last) & frames;
-            if gap < state.step {
-                return;
-            }
-            // The stream ran dry since: one interval missed, as in
-            // descriptor DMA mode, however long it was.
-            if gap >= 2 * state.step {
+        if (next & 7) + parts(length) > LAST_PART + 1 {
+            // No room left in this frame: it slips to the next, once; one
+            // that slipped already is dropped.
+            if gap > state.step {
+                state.stream.pop();
+                state.pool.give(usize::from(packet.slot));
                 state.stream.miss();
+                state.last = Some(frame);
             }
+            return;
+        }
+        // A frame or more went by with nothing sent: one interval missed,
+        // as in descriptor DMA mode, however long it was.
+        if gap >= 2 * state.step {
+            state.stream.miss();
         }
         state.stream.pop();
         state.last = Some(frame);
@@ -141,6 +175,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             length: packet.length,
             sent: 0,
             at: next,
+            disabled: false,
         };
         if self.send_part(iso, state, sending).is_err() {
             state.pool.give(usize::from(packet.slot));
