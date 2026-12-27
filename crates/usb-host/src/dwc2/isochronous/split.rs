@@ -10,7 +10,10 @@
 //! first service due for it whose next microframe leaves room for all its
 //! parts by microframe [`LAST_PART`]; a part that would be late, the
 //! service having come too late for it, ends the packet there, and it
-//! counts as missed.
+//! counts as missed. A packet with no room left in its frame slips to the
+//! next one, once, and after that is dropped as missed; a part's channel
+//! that has not run [`PART_PATIENCE`] microframes on is disabled, and its
+//! packet is missed too.
 //!
 //! So such an endpoint needs [`Controller::service`] (or its own calls)
 //! every microframe while a packet goes out: at 192 bytes, two in a row.
