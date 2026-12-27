@@ -908,6 +908,41 @@ fn a_stream_opened_late_in_a_frame_starts_in_the_next_with_none_missed() {
 }
 
 #[test]
+fn a_keyboard_and_a_card_behind_one_translator_keep_out_of_each_others_way() {
+    let (model, mut hc, hub, indexes) =
+        behind_a_hub(std::vec![keyboard(Speed::Full), sound_card()]);
+    reset_hub_port(&mut hc, &hub, 1);
+    let keys = enumerate(&mut hc, &place(Speed::Full, 1, Some((1, 1))), 2);
+    reset_hub_port(&mut hc, &hub, 2);
+    let card = enumerate(&mut hc, &place(Speed::Full, 2, Some((1, 2))), 3);
+    let pipe = hc.open_pipe(&keys, &KEYS).expect("a pipe");
+    let earpiece = hc.open_iso(&card, &EARPIECE, false).expect("open");
+    let mut reports = Vec::new();
+    let mut sent = 0;
+    for frame in 0..40 {
+        if frame % 8 == 0 {
+            model.borrow_mut().report(indexes[0], 1, &key(frame / 8));
+        }
+        for _ in 0..8 {
+            while hc.iso_room(earpiece) > 0 {
+                assert!(hc.iso_write(earpiece, &audio(sent, 192)));
+                sent += 1;
+            }
+            hc.clock().sleep_nanos(MILLISECOND / 8);
+            hc.service(|packet| reports.push(packet)).expect("served");
+        }
+    }
+    let got = played(&model);
+    assert!(got.len() >= 35, "{}", got.len());
+    assert!(got.iter().enumerate().all(|(n, p)| *p == audio(n, 192)));
+    assert_eq!(hc.iso_missed(earpiece), 0);
+    let keys: Vec<u8> = reports.iter().map(|p| p.bytes[2]).collect();
+    assert_eq!(keys, [0, 1, 2, 3, 4]);
+    assert!(reports.iter().all(|p| p.pipe == pipe));
+    no_violations(&model);
+}
+
+#[test]
 fn a_closed_card_endpoint_stops_and_opens_again() {
     let (model, mut hc, card) = card_behind_a_hub();
     let earpiece = hc.open_iso(&card, &EARPIECE, false).expect("open");
