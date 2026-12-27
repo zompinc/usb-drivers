@@ -140,6 +140,15 @@ fn transfer_size(bytes: usize, packets: usize, pid: u32) -> Result<u32, Error> {
     Ok((pid << PID_SHIFT) | (packets << PACKETS_SHIFT) | bytes)
 }
 
+/// `HCSPLT` `split`, for a complete-split if `complete`.
+const fn splitting(split: u32, complete: bool) -> u32 {
+    if complete {
+        split | SPLIT_COMPLETE
+    } else {
+        split
+    }
+}
+
 const fn toggled(pid: u32) -> u32 {
     if pid == PID_DATA0 {
         PID_DATA1
@@ -226,11 +235,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                 packet.length
             };
             let size = transfer_size(bytes, 1, packet.pid)?;
-            let split = if complete {
-                split | SPLIT_COMPLETE
-            } else {
-                split
-            };
+            let split = splitting(split, complete);
             self.start_channel(CONTROL_CHANNEL, character, split, size, packet.buffer)?;
             let interrupts = self.await_halt(CONTROL_CHANNEL)?;
             match outcome(interrupts, !complete) {
@@ -258,13 +263,18 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         if state.halts > MAX_HALTS {
             return;
         }
-        let next = self.frame_now().wrapping_add(1) & COUNTER_MASK;
+        let next = self.next_frame();
         if state.split != 0 && next & 7 > LAST_START {
             return;
         }
         if self.begin_poll(pipe, state, next, false).is_ok() {
             state.phase = Phase::Start { frame: next >> 3 };
         }
+    }
+
+    /// The (micro)frame after the one the controller is in.
+    fn next_frame(&self) -> u32 {
+        self.frame_now().wrapping_add(1) & COUNTER_MASK
     }
 
     /// Start pipe `pipe`'s channel on its one packet in (micro)frame
@@ -279,11 +289,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let channel = pipe_channel(pipe);
         self.unstick(channel)?;
         let odd = if next & 1 == 0 { 0 } else { CHAR_ODD_FRAME };
-        let split = if complete {
-            state.split | SPLIT_COMPLETE
-        } else {
-            state.split
-        };
+        let split = splitting(state.split, complete);
         let size = transfer_size(state.length, 1, state.pid)?;
         self.start_channel(
             channel,
@@ -297,7 +303,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     /// Ask for the outcome of pipe `pipe`'s start-split in full frame
     /// `frame`.
     fn complete_split(&mut self, pipe: usize, state: &mut Pipe, frame: u32) {
-        let next = self.frame_now().wrapping_add(1) & COUNTER_MASK;
+        let next = self.next_frame();
         if self.begin_poll(pipe, state, next, true).is_ok() {
             state.phase = Phase::Complete { frame };
         }

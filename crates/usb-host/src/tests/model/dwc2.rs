@@ -793,6 +793,16 @@ impl Dwc2 {
         Some(device)
     }
 
+    /// The toggle channel `n`'s transfer starts at.
+    fn pid(&self, n: usize) -> u32 {
+        (self.channels[n].size >> 29) & 3
+    }
+
+    /// The bytes channel `n`'s transfer asks for, in buffer DMA mode.
+    fn asked(&self, n: usize) -> usize {
+        (self.channels[n].size & 0x7_FFFF) as usize
+    }
+
     fn packet(&self, n: usize) -> usize {
         (self.channels[n].character & 0x7FF) as usize
     }
@@ -832,23 +842,32 @@ impl Dwc2 {
         }
     }
 
+    /// A SETUP of `asked` bytes in `buffer` to `device` on channel `n`:
+    /// whether the device took it rather than stalling.
+    fn setup(&mut self, n: usize, device: usize, buffer: u32, asked: usize) -> bool {
+        self.transfers += 1;
+        if asked != 8 || self.inward(n) {
+            self.violation(format!("a SETUP of {asked} bytes"));
+        }
+        let bytes = self.area.read_buffer(buffer, 8, &mut self.violations);
+        let setup: [u8; 8] = bytes.try_into().expect("eight bytes");
+        let packet = self.packet(n);
+        self.transfer = self
+            .world
+            .begin_control(device, setup, packet, &mut self.violations);
+        self.transfer.is_some()
+    }
+
     fn run_control(&mut self, n: usize, device: usize, at: u32, status: u32) {
         let asked = (status & DESC_BYTES) as usize;
         let buffer = self.area.read32(at + 4);
-        let pid = (self.channels[n].size >> 29) & 3;
+        let pid = self.pid(n);
         let inward = self.inward(n);
         if status & DESC_SETUP != 0 {
-            self.transfers += 1;
-            if asked != 8 || pid != PID_SETUP || inward {
-                self.violation(format!("a SETUP of {asked} bytes, PID {pid}"));
+            if pid != PID_SETUP {
+                self.violation(format!("a SETUP at PID {pid}"));
             }
-            let bytes = self.area.read_buffer(buffer, 8, &mut self.violations);
-            let setup: [u8; 8] = bytes.try_into().expect("eight bytes");
-            let packet = self.packet(n);
-            self.transfer = self
-                .world
-                .begin_control(device, setup, packet, &mut self.violations);
-            let stalled = self.transfer.is_none();
+            let stalled = !self.setup(n, device, buffer, asked);
             self.retire(n, at, status, 0, stalled);
             if stalled {
                 self.halt(n, INT_STALL);
@@ -1034,7 +1053,7 @@ impl Dwc2 {
         let Some(report) = self.world.next_report(device, endpoint) else {
             return Answer::Nak;
         };
-        let pid = (self.channels[n].size >> 29) & 3;
+        let pid = self.pid(n);
         let expected = *self.toggles.entry((device, endpoint)).or_insert(PID_DATA0);
         let _ = self.toggles.insert((device, endpoint), toggled(expected));
         if pid == expected {
@@ -1154,7 +1173,7 @@ impl Dwc2 {
     /// What `device` says to channel `n`'s transfer.
     fn answer(&mut self, n: usize, device: usize, periodic: bool) -> Answer {
         let size = self.channels[n].size;
-        let asked = (size & 0x7_FFFF) as usize;
+        let asked = self.asked(n);
         if (size >> 19) & 0x3FF == 0 {
             self.violation(format!("channel {n}: a transfer of no packets"));
         }
@@ -1173,22 +1192,13 @@ impl Dwc2 {
     fn control_answer(&mut self, n: usize, device: usize, asked: usize) -> Answer {
         let buffer = self.channels[n].dma;
         let packet = self.packet(n).max(1);
-        let pid = (self.channels[n].size >> 29) & 3;
+        let pid = self.pid(n);
         let inward = self.inward(n);
         if pid == PID_SETUP {
-            self.transfers += 1;
-            if asked != 8 || inward {
-                self.violation(format!("a SETUP of {asked} bytes"));
-            }
-            let bytes = self.area.read_buffer(buffer, 8, &mut self.violations);
-            let setup: [u8; 8] = bytes.try_into().expect("eight bytes");
-            self.transfer = self
-                .world
-                .begin_control(device, setup, packet, &mut self.violations);
             self.control_pid = PID_DATA1;
             self.staged.clear();
             self.taken.clear();
-            return if self.transfer.is_some() {
+            return if self.setup(n, device, buffer, asked) {
                 Answer::Out
             } else {
                 Answer::Stall
@@ -1249,7 +1259,7 @@ impl Dwc2 {
     /// the core leaves them.
     fn finish(&mut self, n: usize, answer: Answer) {
         let size = self.channels[n].size;
-        let asked = (size & 0x7_FFFF) as usize;
+        let asked = self.asked(n);
         let packet = self.packet(n).max(1);
         let moved = match answer {
             Answer::In(bytes) => {
@@ -1267,7 +1277,7 @@ impl Dwc2 {
             Answer::Error => return self.halt(n, INT_TRANSACTION),
             Answer::Mismatch => return self.halt(n, INT_TOGGLE),
         };
-        let mut pid = (size >> 29) & 3;
+        let mut pid = self.pid(n);
         if moved.div_ceil(packet).max(1) % 2 == 1 {
             pid = toggled(pid);
         }
@@ -1281,7 +1291,7 @@ impl Dwc2 {
     fn start_split(&mut self, n: usize, device: usize, periodic: bool) {
         self.start_splits += 1;
         let size = self.channels[n].size;
-        let (asked, packets) = ((size & 0x7_FFFF) as usize, (size >> 19) & 0x3FF);
+        let (asked, packets) = (self.asked(n), (size >> 19) & 0x3FF);
         if packets != 1 || asked > self.packet(n) {
             self.violation(format!(
                 "channel {n}: a split of {asked} bytes in {packets} packets"
@@ -1327,7 +1337,7 @@ impl Dwc2 {
         if self.microframes < at + least + self.translator_delay {
             return self.halt(n, INT_NYET);
         }
-        let asked = (self.channels[n].size & 0x7_FFFF) as usize;
+        let asked = self.asked(n);
         if !self.inward(n) && asked != 0 {
             self.violation(format!(
                 "channel {n}: an OUT complete-split carrying {asked} bytes"
