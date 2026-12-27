@@ -39,6 +39,12 @@
 //! the endpoint's own calls, which must come more often than its queue
 //! lasts: at one 3072-byte packet a microframe, 8 ms.
 //!
+//! # In buffer DMA mode
+//!
+//! A full-speed OUT endpoint behind a high-speed hub's transaction
+//! translator, such as a sound card's playback, goes a packet a frame by
+//! start-splits the driver starts itself: see [`split`].
+//!
 //! # Buffers
 //!
 //! The memory past [`BASE_AREA_BYTES`](super::BASE_AREA_BYTES) is a pool of
@@ -54,12 +60,15 @@ use super::{
     BASE_AREA_BYTES, CH_ALL, CH_HALTED, CHAR_ENABLE, CHAR_TRANSACTIONS_MASK,
     CHAR_TRANSACTIONS_SHIFT, COUNTER_BITS, COUNTER_MASK, Controller, DESC_ACTIVE, DESC_BUFFER,
     DESC_STATUS_MASK, DESC_STATUS_SHIFT, DESCRIPTOR, Error, FIRST_ISO_LIST, HCCHAR, HCINT,
-    MAX_PIPES, Mode, NTD_SHIFT, PAGE, PID_DATA0, PID_SHIFT, TYPE_ISOCHRONOUS, channel_character,
+    MAX_PIPES, Mode, NTD_SHIFT, PAGE, PID_DATA0, PID_SHIFT, TYPE_ISOCHRONOUS, buffered,
+    channel_character,
 };
 use crate::host::{Endpoint, ISO_BYTES, Target};
 use crate::iso::{Buffers, Held, Schedule, Stream, gone_by};
 use crate::usb::Speed;
 use crate::{Clock, Dma, Registers};
+
+mod split;
 
 /// The most isochronous endpoints open at once: a headset's two, or a
 /// camera's one and one to spare.
@@ -130,11 +139,13 @@ const fn iso_channel(iso: usize) -> u32 {
     (1 + MAX_PIPES + iso) as u32
 }
 
-/// A packet queued: its buffer, and the (micro)frame it is due in.
+/// A packet queued: its buffer, the (micro)frame it is due in, and in
+/// buffer DMA mode its bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 struct Queued {
     slot: u16,
     at: u16,
+    length: u16,
 }
 
 /// One isochronous endpoint's bookkeeping.
@@ -165,6 +176,13 @@ pub(super) struct Iso {
     closing: bool,
     /// The packets queued.
     stream: Stream<Queued, ISO_QUEUED>,
+    /// In buffer DMA mode: its `HCSPLT`, the packet going out, the full
+    /// frame the last one began in, and the frame the oldest found no room
+    /// in, if it did.
+    split: u32,
+    sending: Option<split::Sending>,
+    last: Option<u32>,
+    slipped: Option<u32>,
     pool: Buffers<{ ISO_SLOTS / 32 }>,
     /// IN packets read and not taken: buffer and length.
     held: Held<ISO_HELD>,
@@ -204,10 +222,12 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`] for a low-speed device or one behind a hub's
-    /// transaction translator; [`Error::TooLong`] for a packet past
-    /// [`ISO_BYTES`], more than three transactions a microframe (one at
-    /// full speed), or an OUT interval larger than the periodic FIFO;
+    /// [`Error::Unsupported`] for a low-speed device; in descriptor DMA mode
+    /// for one behind a hub's transaction translator, and in buffer DMA
+    /// mode for anything but an OUT endpoint behind one; [`Error::TooLong`]
+    /// for a packet past [`ISO_BYTES`] (in buffer DMA mode, a full-speed
+    /// packet's 1023 bytes), more than three transactions a microframe (one
+    /// at full speed), or an OUT interval larger than the periodic FIFO;
     /// [`Error::NoPipe`] when all [`MAX_ISOS`] are open or the core has too
     /// few channels; [`Error::Memory`] when the pool has too few pages
     /// left.
@@ -217,11 +237,11 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         endpoint: &Endpoint,
         inward: bool,
     ) -> Result<usize, Error> {
-        // Buffer DMA mode has none yet; descriptor DMA mode cannot split.
-        if self.mode == Mode::Buffer {
+        self.refuse_split(target)?;
+        let split = buffered::split_bits(target);
+        if self.mode == Mode::Buffer && (inward || split == 0) {
             return Err(Error::Unsupported);
         }
-        self.refuse_split(target)?;
         let high = match target.speed {
             Speed::High => true,
             Speed::Full => false,
@@ -230,8 +250,13 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let packet = usize::from(endpoint.packet());
         let transactions = usize::from(endpoint.transactions());
         let bytes = packet * transactions;
+        let largest = if split == 0 {
+            ISO_BYTES
+        } else {
+            split::FULL_BYTES
+        };
         if packet == 0
-            || packet > ISO_BYTES
+            || packet > largest
             || transactions > if high { 3 } else { 1 }
             || (!inward && bytes > self.periodic_bytes)
         {
@@ -273,6 +298,10 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             size: 0,
             closing: false,
             stream: Stream::new(inward, 0),
+            split,
+            sending: None,
+            last: None,
+            slipped: None,
             pool: Buffers::first(0),
             held: Held::new(),
         };
@@ -282,7 +311,14 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         state.stream = Stream::new(inward, capacity.min(slots / 2));
         state.pool = Buffers::first(slots);
         state.held = Held::with_limit(slots - state.stream.capacity());
-        if let Err(error) = self.start_iso(iso, target, endpoint.number, &mut state) {
+        let started = if split == 0 {
+            self.start_iso(iso, target, endpoint.number, &mut state)
+        } else {
+            self.unstick(channel).map(|()| {
+                state.character = Self::iso_character(target, endpoint.number, &state);
+            })
+        };
+        if let Err(error) = started {
             self.give_pages(&state);
             return Err(error);
         }
@@ -332,14 +368,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     ) -> Result<(), Error> {
         let channel = iso_channel(iso);
         self.clear_list(iso, state);
-        state.character = (channel_character(
-            target,
-            number,
-            state.packet,
-            state.stream.inward,
-            TYPE_ISOCHRONOUS,
-        ) & !CHAR_TRANSACTIONS_MASK)
-            | (state.transactions << CHAR_TRANSACTIONS_SHIFT);
+        state.character = Self::iso_character(target, number, state);
         let list = u32::try_from(state.list - 1).unwrap_or(0);
         let schedule = if state.high {
             microframes(state.step)
@@ -361,6 +390,18 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// `HCCHAR` for endpoint `number` of `target`, as `state` has it.
+    fn iso_character(target: &Target, number: u8, state: &Iso) -> u32 {
+        (channel_character(
+            target,
+            number,
+            state.packet,
+            state.stream.inward,
+            TYPE_ISOCHRONOUS,
+        ) & !CHAR_TRANSACTIONS_MASK)
+            | (state.transactions << CHAR_TRANSACTIONS_SHIFT)
     }
 
     /// Put out every descriptor of `iso`'s list.
@@ -429,7 +470,11 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             .write32(word, DESC_ACTIVE | (bytes & DESC_ISO_BYTES_MASK));
         self.memory.barrier();
         if let (Ok(slot), Ok(at)) = (u16::try_from(slot), u16::try_from(at)) {
-            state.stream.push(Queued { slot, at });
+            state.stream.push(Queued {
+                slot,
+                at,
+                length: 0,
+            });
         }
         Ok(())
     }
@@ -447,6 +492,11 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                 self.give_pages(&state);
                 self.store_iso(iso, None);
             }
+            return;
+        }
+        if state.split != 0 {
+            self.step_split_iso(iso, &mut state);
+            self.store_iso(iso, Some(state));
             return;
         }
         let halted = self.read_channel(channel, HCINT) & CH_HALTED != 0;
@@ -535,7 +585,12 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         };
         self.memory.write_bytes(start, packet);
         self.memory.flush(start, packet.len());
-        if self.queue_iso(iso, &mut state, slot, packet.len()).is_err() {
+        let queued = if state.split == 0 {
+            self.queue_iso(iso, &mut state, slot, packet.len())
+        } else {
+            split::queue(&mut state, slot, packet.len())
+        };
+        if queued.is_err() {
             state.pool.give(slot);
             return false;
         }
@@ -600,9 +655,13 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             return true;
         };
         let channel = iso_channel(iso);
-        self.mark_frames(channel, false, 1);
+        if state.split == 0 {
+            self.mark_frames(channel, false, 1);
+        }
         let halted = self.halt_channel(channel);
-        self.clear_list(iso, &state);
+        if state.split == 0 {
+            self.clear_list(iso, &state);
+        }
         if halted {
             self.give_pages(&state);
             self.store_iso(iso, None);

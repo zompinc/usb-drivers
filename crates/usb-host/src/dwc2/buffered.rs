@@ -18,8 +18,13 @@
 //! other at once. An interrupt pipe moves on at each [`Controller::service`]:
 //! a start-split goes in microframes 0 to [`LAST_START`] of a frame, so its
 //! complete-splits, two to four microframes later as the translator's
-//! budget has them, fall in the same frame; one the frame has passed by is
-//! dropped, and the pipe polls again.
+//! budget has them, fall in the same frame; one whose frame ends first is
+//! dropped, and no complete-split goes past it. A pipe is polled once a
+//! frame, a NAK or not: the translator's periodic budget has room for one,
+//! beside the other endpoints behind it. Its start-split keeps out of the
+//! microframes an isochronous packet's parts go in, from
+//! [`FIRST_PART`](super::isochronous): a translator that takes both in one
+//! microframe garbles the isochronous packet, with nothing to say so.
 //!
 //! So such a pipe needs [`Controller::service`] every microframe or two
 //! (125 to 250 us): a start-split, its complete-split and the report each
@@ -41,13 +46,13 @@ use crate::{Clock, Dma, Registers};
 
 /// `HCSPLT`: a split, a complete-split rather than a start-split, the
 /// whole payload in one, and the hub's address above its port's.
-const SPLIT_ENABLE: u32 = 1 << 31;
+pub(super) const SPLIT_ENABLE: u32 = 1 << 31;
 const SPLIT_COMPLETE: u32 = 1 << 16;
-const SPLIT_ALL: u32 = 3 << 14;
+pub(super) const SPLIT_ALL: u32 = 3 << 14;
 const SPLIT_HUB_SHIFT: u32 = 7;
 /// `HCCHAR`: a periodic transaction goes in an odd (micro)frame, or else
 /// in an even one.
-const CHAR_ODD_FRAME: u32 = 1 << 29;
+pub(super) const CHAR_ODD_FRAME: u32 = 1 << 29;
 /// `HCTSIZ` in this mode: the bytes, and the packets above them.
 const SIZE_MASK: u32 = 0x7_FFFF;
 const PACKETS_SHIFT: u32 = 19;
@@ -58,8 +63,9 @@ const CH_NAK: u32 = 1 << 4;
 const CH_ACK: u32 = 1 << 5;
 const CH_NYET: u32 = 1 << 6;
 const CH_TOGGLE: u32 = 1 << 10;
-/// The last microframe of a frame an interrupt start-split goes in.
-pub(super) const LAST_START: u32 = 4;
+/// The last microframe of a frame an interrupt start-split goes in: before
+/// the isochronous parts' first.
+pub(super) const LAST_START: u32 = 2;
 /// Transaction errors a split control packet takes before it fails.
 const SPLIT_TRIES: u32 = 3;
 
@@ -76,7 +82,7 @@ pub(super) enum Phase {
 
 /// What a halted channel's interrupts say.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Outcome {
+pub(super) enum Outcome {
     /// The transfer moved.
     Done,
     /// The translator took the start-split.
@@ -93,7 +99,7 @@ enum Outcome {
 
 /// What channel interrupts `interrupts` say, for a start-split if
 /// `starting`.
-const fn outcome(interrupts: u32, starting: bool) -> Outcome {
+pub(super) const fn outcome(interrupts: u32, starting: bool) -> Outcome {
     if interrupts & CH_STALL != 0 {
         Outcome::Failed(Error::Stall)
     } else if interrupts & CH_BABBLE != 0 {
@@ -126,7 +132,7 @@ pub(super) fn split_bits(target: &Target) -> u32 {
 }
 
 /// `HCTSIZ` for `bytes` in `packets` packets, from toggle `pid`.
-fn transfer_size(bytes: usize, packets: usize, pid: u32) -> Result<u32, Error> {
+pub(super) fn transfer_size(bytes: usize, packets: usize, pid: u32) -> Result<u32, Error> {
     let bytes = u32::try_from(bytes)
         .ok()
         .filter(|&bytes| bytes <= SIZE_MASK)
@@ -262,24 +268,27 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     }
 
     /// Start pipe `pipe`'s next poll, unless it has stopped or, for a
-    /// split, the frame is too far on for its start-split: then it waits
-    /// for the next service.
+    /// split, the frame is too far on for its start-split or was polled in
+    /// already: then it waits for the next service. A split is polled once
+    /// a frame, as a translator's budget has it, even after a NAK.
     pub(super) fn arm_pipe(&mut self, pipe: usize, state: &mut Pipe) {
         state.phase = Phase::Idle;
         if state.halts > MAX_HALTS {
             return;
         }
         let next = self.next_frame();
-        if state.split != 0 && next & 7 > LAST_START {
+        let frame = next >> 3;
+        if state.split != 0 && (next & 7 > LAST_START || state.polled == Some(frame)) {
             return;
         }
         if self.begin_poll(pipe, state, next, false).is_ok() {
-            state.phase = Phase::Start { frame: next >> 3 };
+            state.phase = Phase::Start { frame };
+            state.polled = Some(frame);
         }
     }
 
     /// The (micro)frame after the one the controller is in.
-    fn next_frame(&self) -> u32 {
+    pub(super) fn next_frame(&self) -> u32 {
         self.frame_now().wrapping_add(1) & COUNTER_MASK
     }
 
@@ -348,12 +357,14 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                 let left = (size & SIZE_MASK) as usize;
                 receive(self.read_packet(pipe, 0, state.length.saturating_sub(left)));
             }
-            Outcome::Started => self.complete_split(pipe, state, frame),
             // While the frame lasts; past it the translator has dropped it.
             // A NYET with no split is no answer at all.
-            Outcome::Again if state.split != 0 && self.frame_now() >> 3 == frame => {
+            Outcome::Started | Outcome::Again
+                if state.split != 0 && self.next_frame() >> 3 == frame =>
+            {
                 self.complete_split(pipe, state, frame);
             }
+            Outcome::Started => {}
             Outcome::Again | Outcome::Restart | Outcome::Missed => {}
             Outcome::Failed(error) => {
                 state.halts += 1;

@@ -8,9 +8,10 @@
 //! a full- or low-speed device behind a high-speed hub. In buffer DMA mode
 //! the driver starts every transaction itself (`buffered`), which reaches
 //! such a device through the hub's transaction translator, at the cost of
-//! the processor's time and of isochronous endpoints; an interrupt pipe
-//! through a translator needs [`Controller::service`] every microframe or
-//! two.
+//! the processor's time and of most isochronous endpoints: there only a
+//! full-speed OUT endpoint through a translator, such as a sound card's
+//! playback. An interrupt pipe or isochronous endpoint through a
+//! translator needs [`Controller::service`] every microframe or two.
 //!
 //! # Channels and descriptors
 //!
@@ -39,7 +40,8 @@
 //! refuses such a device with [`Error::Unsupported`]. A full- or low-speed
 //! device on the root port itself, and a high-speed device behind any
 //! number of high-speed hubs, are driven in both modes. Buffer DMA mode has
-//! no isochronous endpoints yet, and neither mode bulk transfers.
+//! no isochronous IN endpoint, nor one not reached through a translator,
+//! and neither mode bulk transfers.
 //!
 //! The ESP32-P4's high-speed port fails a low-speed device's first
 //! transaction, under ESP-IDF's driver as well
@@ -374,7 +376,8 @@ pub enum Mode {
     #[default]
     Descriptor,
     /// The driver starts each transaction: any device behind any hub, and
-    /// no isochronous endpoints.
+    /// of isochronous endpoints only a full-speed OUT one through a hub's
+    /// transaction translator.
     Buffer,
 }
 
@@ -395,8 +398,10 @@ struct Pipe {
     schedule: u32,
     /// In buffer DMA mode, `HCSPLT` for it, zero if it needs no split.
     split: u32,
-    /// In buffer DMA mode, what its channel is doing.
+    /// In buffer DMA mode, what its channel is doing, and for a split the
+    /// full frame it was last polled in.
     phase: buffered::Phase,
+    polled: Option<u32>,
 }
 
 /// Halts in a row after which a pipe is left stopped, as EHCI's.
@@ -933,6 +938,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             schedule,
             split: buffered::split_bits(target),
             phase: buffered::Phase::Idle,
+            polled: None,
         };
         if self.mode == Mode::Buffer {
             // What a start needs, now, rather than at each service after.
