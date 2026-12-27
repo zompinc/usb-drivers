@@ -202,6 +202,12 @@ const PID_SETUP: u32 = 3;
 /// `HCTSIZ`'s descriptors in the list, less one.
 const NTD_SHIFT: u32 = 8;
 
+/// `HFNUM` reads after the first, at most, waiting for two that agree.
+const HFNUM_READS: usize = 4;
+/// The bits of `HFNUM`'s (micro)frame number.
+const COUNTER_BITS: u32 = 14;
+const COUNTER_MASK: u32 = (1 << COUNTER_BITS) - 1;
+
 // ---------------------------------------------------------------------------
 // Descriptors
 // ---------------------------------------------------------------------------
@@ -716,23 +722,14 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         );
         self.memory.barrier();
         let character = channel_character(target, 0, packet, inward, TYPE_CONTROL);
-        self.start_channel(CONTROL_CHANNEL, character, pid << PID_SHIFT, CONTROL_LIST)?;
-        let finished = {
-            let registers = &self.registers;
-            let at = channel_register(CONTROL_CHANNEL, HCINT);
-            wait_for(&mut self.clock, TRANSFER_PATIENCE, POLL_STEP, || {
-                registers.read32(at) & CH_HALTED != 0
-            })
-        };
-        if !finished {
-            let _ = self.halt_channel(CONTROL_CHANNEL);
-            return Err(Error::Timeout);
-        }
-        let interrupts = self.read_channel(CONTROL_CHANNEL, HCINT);
-        self.write_channel(CONTROL_CHANNEL, HCINT, CH_ALL);
-        // The descriptor, and the buffer it filled, after the halt that
-        // says they are done.
-        self.memory.barrier();
+        self.start_channel(
+            CONTROL_CHANNEL,
+            character,
+            0,
+            pid << PID_SHIFT,
+            CONTROL_LIST,
+        )?;
+        let interrupts = self.await_halt(CONTROL_CHANNEL)?;
         let status = self.memory.read32(CONTROL_LIST);
         // The buffer, after the status that says what it holds.
         self.memory.barrier();
@@ -746,24 +743,51 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         Ok(asked.saturating_sub(left).min(length))
     }
 
-    /// Set channel `channel` up for an endpoint and start it on the list at
-    /// `list`.
+    /// Set channel `channel` up for an endpoint, its split if it has one,
+    /// and start it on the list (in buffer DMA mode the buffer) at `at`.
     fn start_channel(
         &mut self,
         channel: u32,
         character: u32,
+        split: u32,
         size: u32,
-        list: usize,
+        at: usize,
     ) -> Result<(), Error> {
-        let address = self.address(list)?;
+        let address = self.address(at)?;
         self.write_channel(channel, HCINT, CH_ALL);
         self.write_channel(channel, HCINTMSK, CH_HALTED | CH_AHB_ERROR);
-        self.write_channel(channel, HCSPLT, 0);
+        self.write_channel(channel, HCSPLT, split);
         self.write_channel(channel, HCCHAR, character);
         self.write_channel(channel, HCTSIZ, size);
         self.write_channel(channel, HCDMA, address);
         self.write_channel(channel, HCCHAR, character | CHAR_ENABLE);
         Ok(())
+    }
+
+    /// Wait for channel `channel` to halt: its interrupts, acknowledged.
+    /// What it wrote -- a descriptor, a buffer -- may be read after.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] if it has not halted in [`TRANSFER_PATIENCE`]: it
+    /// is then told to.
+    fn await_halt(&mut self, channel: u32) -> Result<u32, Error> {
+        let finished = {
+            let registers = &self.registers;
+            let at = channel_register(channel, HCINT);
+            wait_for(&mut self.clock, TRANSFER_PATIENCE, POLL_STEP, || {
+                registers.read32(at) & CH_HALTED != 0
+            })
+        };
+        if !finished {
+            let _ = self.halt_channel(channel);
+            return Err(Error::Timeout);
+        }
+        let interrupts = self.read_channel(channel, HCINT);
+        self.write_channel(channel, HCINT, CH_ALL);
+        // What it wrote, after the halt that says it is done.
+        self.memory.barrier();
+        Ok(interrupts)
     }
 
     /// Halt channel `channel` if an earlier halt did not take, before its
@@ -892,7 +916,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         let size = (state.pid << PID_SHIFT)
             | (((PIPE_DESCRIPTORS - 1) as u32) << NTD_SHIFT)
             | state.schedule;
-        self.start_channel(pipe_channel(pipe), state.character, size, list)
+        self.start_channel(pipe_channel(pipe), state.character, 0, size, list)
     }
 
     /// Take pipe `pipe` out of the frames and halt its channel, so the
@@ -1014,6 +1038,22 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     // -----------------------------------------------------------------------
     // Plumbing
     // -----------------------------------------------------------------------
+
+    /// The (micro)frame the controller is in: `HFNUM` read until two reads
+    /// agree, as on the ESP32-P4 one now and then comes out two microframes
+    /// ahead, and a packet would be taken for missed while its descriptor
+    /// is still due.
+    pub(super) fn frame_now(&self) -> u32 {
+        let mut last = self.read(HFNUM) & COUNTER_MASK;
+        for _ in 0..HFNUM_READS {
+            let now = self.read(HFNUM) & COUNTER_MASK;
+            if now == last {
+                break;
+            }
+            last = now;
+        }
+        last
+    }
 
     fn address(&self, offset: usize) -> Result<u32, Error> {
         self.memory.device_address(offset).ok_or(Error::Memory)
