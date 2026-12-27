@@ -181,7 +181,7 @@ pub(in crate::tests) struct Dwc2 {
     frame_list: u32,
     port: Port,
     channels: [Channel; CHANNELS],
-    microframes: u64,
+    pub(in crate::tests) microframes: u64,
     transfer: Option<Transfer>,
     pub(in crate::tests) violations: Vec<String>,
     /// The data toggle each device's IN endpoint sends next.
@@ -229,6 +229,9 @@ pub(in crate::tests) struct Dwc2 {
     /// Isochronous OUT packets a translator got only part of, which it
     /// sends on garbled.
     pub(in crate::tests) garbled: u32,
+    /// Leave isochronous start-splits unanswered, the channel running,
+    /// until it is disabled.
+    pub(in crate::tests) iso_silent: bool,
     /// Halt this many of the next interrupt transactions with NYET, as no
     /// device should.
     pub(in crate::tests) nyet_next: u32,
@@ -287,6 +290,7 @@ impl Dwc2 {
             start_splits: 0,
             parts: BTreeMap::new(),
             garbled: 0,
+            iso_silent: false,
             nyet_next: 0,
             out_of_step: std::collections::BTreeSet::new(),
         }))
@@ -1347,6 +1351,9 @@ impl Dwc2 {
     /// the packet, which must follow the part before it in the next
     /// microframe, and sends the packet on once it has the last.
     fn iso_start_split(&mut self, n: usize) {
+        if self.iso_silent {
+            return;
+        }
         let split = self.channels[n].split;
         if split & (1 << 31) == 0 || split & (1 << 16) != 0 || self.inward(n) {
             self.violation(format!(

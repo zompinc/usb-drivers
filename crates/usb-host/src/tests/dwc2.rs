@@ -843,6 +843,40 @@ fn a_part_the_service_comes_too_late_for_ends_its_packet_as_missed() {
 }
 
 #[test]
+fn a_channel_that_never_halts_is_stopped_and_the_stream_goes_on() {
+    let (model, mut hc, card) = card_behind_a_hub();
+    let earpiece = hc.open_iso(&card, &EARPIECE, false).expect("open");
+    model.borrow_mut().iso_silent = true;
+    let _ = play(&mut hc, earpiece, 5, MILLISECOND / 8, 192);
+    assert!(hc.iso_missed(earpiece) > 0, "counted");
+    model.borrow_mut().iso_silent = false;
+    let before = played(&model).len();
+    let _ = play(&mut hc, earpiece, 10, MILLISECOND / 8, 192);
+    assert!(played(&model).len() - before >= 5, "it plays again");
+    no_violations(&model);
+}
+
+#[test]
+fn a_packet_the_service_never_comes_in_time_to_start_is_dropped() {
+    let (model, mut hc, card) = card_behind_a_hub();
+    // Five parts: it starts only in microframe 0 or 1.
+    let large = Endpoint {
+        max_packet: 900,
+        ..EARPIECE
+    };
+    let earpiece = hc.open_iso(&card, &large, false).expect("open");
+    // Served in microframes 2 and 6 only: never in time.
+    while model.borrow().microframes % 8 != 2 {
+        hc.clock().sleep_nanos(MILLISECOND / 8);
+    }
+    let queue = hc.iso_room(earpiece);
+    let sent = play(&mut hc, earpiece, 100, MILLISECOND / 2, 900);
+    assert!(hc.iso_missed(earpiece) > 0, "counted");
+    assert!(sent > queue, "the queue moves: {sent} of {queue}");
+    no_violations(&model);
+}
+
+#[test]
 fn a_closed_card_endpoint_stops_and_opens_again() {
     let (model, mut hc, card) = card_behind_a_hub();
     let earpiece = hc.open_iso(&card, &EARPIECE, false).expect("open");
