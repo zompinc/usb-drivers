@@ -37,7 +37,8 @@
 //! * a split to the wrong hub or port, or of part of a payload, a split
 //!   asking for more than a packet, an interrupt start-split past
 //!   microframe 4 (its complete-splits would fall in the next frame), and
-//!   a complete-split with no start-split before it;
+//!   a complete-split with no start-split before it, and `HCSPLT` set
+//!   without its enable;
 //! * `HPRT0` written with its enable set, which turns the port off;
 //! * a root port reset held less than 10 ms;
 //! * a SETUP that is not eight bytes, an IN descriptor that is not whole
@@ -222,6 +223,9 @@ pub(in crate::tests) struct Dwc2 {
     taken: Vec<u8>,
     /// Start-splits run.
     pub(in crate::tests) start_splits: u32,
+    /// Halt this many of the next interrupt transactions with NYET, as no
+    /// device should.
+    pub(in crate::tests) nyet_next: u32,
     /// Interrupt endpoints whose report a translator dropped: each has
     /// moved its toggle on, and its next report is one the host does not
     /// expect.
@@ -275,6 +279,7 @@ impl Dwc2 {
             staged: Vec::new(),
             taken: Vec::new(),
             start_splits: 0,
+            nyet_next: 0,
             out_of_step: std::collections::BTreeSet::new(),
         }))
     }
@@ -1110,6 +1115,13 @@ impl Dwc2 {
 
     fn run_buffered_channel(&mut self, n: usize, periodic: bool) {
         let split = self.channels[n].split;
+        if split != 0 && split & (1 << 31) == 0 {
+            self.violation(format!("channel {n}: HCSPLT {split:#x} without its enable"));
+        }
+        if periodic && split == 0 && self.nyet_next > 0 {
+            self.nyet_next -= 1;
+            return self.halt(n, INT_NYET);
+        }
         // A complete-split is the translator's to answer, from what it
         // holds: the device may answer to another address by now.
         if split & (1 << 31) != 0 && split & (1 << 16) != 0 {

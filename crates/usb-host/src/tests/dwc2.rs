@@ -166,9 +166,12 @@ fn a_core_that_is_not_a_dwc2_cannot_host_or_has_no_descriptor_dma_is_refused() {
 fn a_core_without_descriptor_dma_comes_up_in_buffer_dma_mode() {
     let model = Dwc2::new();
     model.borrow_mut().hwcfg4 &= !(1 << 30);
+    // What descriptor DMA mode left, which a soft reset need not clear.
+    model.borrow_mut().hcfg |= (1 << 23) | (3 << 24) | (1 << 26);
     let _hc = start_in(&model, Mode::Buffer);
     let m = model.borrow();
     assert_eq!(m.hcfg & (1 << 23), 0, "no descriptor DMA");
+    assert_eq!(m.hcfg & (3 << 24), 0, "no frame list size");
     assert_eq!(m.hcfg & (1 << 26), 0, "no frame list");
     assert!(m.powered());
     assert!(m.violations.is_empty(), "{:?}", m.violations);
@@ -340,6 +343,105 @@ fn a_target_the_driver_cannot_serve_is_refused() {
     );
     assert_eq!(model.borrow().transfers, transfers);
     no_violations(&model);
+}
+
+#[test]
+fn a_control_packet_size_no_device_has_is_refused() {
+    for mode in MODES {
+        let (model, mut hc, target, _) = board_in(keyboard(Speed::Full), mode);
+        let request = Setup::get_descriptor(DEVICE, 0, 0, 18);
+        let mut bytes = [0; 18];
+        let transfers = model.borrow().transfers;
+        for max_packet in [10, 63] {
+            let odd = Target {
+                max_packet,
+                ..target
+            };
+            assert_eq!(
+                hc.control(&odd, &request, Data::In(&mut bytes)),
+                Err(Error::Unsupported),
+                "{max_packet}"
+            );
+        }
+        assert_eq!(model.borrow().transfers, transfers);
+        no_violations(&model);
+    }
+}
+
+#[test]
+fn a_translator_at_a_hub_or_port_hcsplt_cannot_name_is_refused() {
+    let (model, mut hc, _hub, _) = behind_a_hub(std::vec![keyboard(Speed::Full)]);
+    let request = Setup::get_descriptor(DEVICE, 0, 0, 8);
+    let mut bytes = [0; 8];
+    let transfers = model.borrow().transfers;
+    for translator in [(1, 0), (1, 128), (1, 129), (0, 1), (128, 1)] {
+        let place = place(Speed::Full, 1, Some(translator));
+        assert_eq!(hc.open(&place), Err(Error::Unsupported), "{translator:?}");
+        let target = Target {
+            address: 2,
+            speed: Speed::Full,
+            max_packet: 8,
+            translator: Some(translator),
+            slot: 0,
+            route: 1,
+            root_port: 0,
+        };
+        assert_eq!(
+            hc.control(&target, &request, Data::In(&mut bytes)),
+            Err(Error::Unsupported),
+            "{translator:?}"
+        );
+        assert_eq!(hc.open_pipe(&target, &KEYS), Err(Error::Unsupported));
+    }
+    assert_eq!(model.borrow().transfers, transfers);
+    no_violations(&model);
+}
+
+#[test]
+fn a_split_control_transfer_gives_up_in_its_time_whatever_its_packets() {
+    // A low-speed device: its configuration is eight packets.
+    let (model, mut hc, hub, _) = behind_a_hub(std::vec![sem_keyboard()]);
+    reset_hub_port(&mut hc, &hub, 1);
+    let target = enumerate(&mut hc, &place(Speed::Low, 1, Some((1, 1))), 2);
+    // A translator slow enough that each packet takes half a second: a
+    // stage has a second, not a second a packet.
+    model.borrow_mut().translator_delay = 4_000;
+    let mut config = [0; 128];
+    let began = hc.clock().now_nanos();
+    let result = hc.control(
+        &target,
+        &Setup::get_descriptor(CONFIGURATION, 0, 0, 128),
+        Data::In(&mut config),
+    );
+    let took = hc.clock().now_nanos() - began;
+    assert_eq!(result, Err(Error::Timeout));
+    assert!(took < 2500 * MILLISECOND, "{} ms", took / MILLISECOND);
+}
+
+#[test]
+fn a_nyet_from_a_device_with_no_split_is_polled_again() {
+    let (model, mut hc, target, index) = board_in(keyboard(Speed::High), Mode::Buffer);
+    let _ = hc.open_pipe(&target, &KEYS).expect("a pipe");
+    model.borrow_mut().nyet_next = 2;
+    model.borrow_mut().report(index, 1, &key(5));
+    let packets = run_fast(&mut hc, 10);
+    assert_eq!(packets.iter().map(|p| p.bytes[2]).collect::<Vec<_>>(), [5]);
+    no_violations(&model);
+}
+
+#[test]
+fn a_pipe_on_a_channel_that_will_not_halt_is_refused() {
+    for mode in MODES {
+        let (model, mut hc, target, _) = board_in(keyboard(Speed::Full), mode);
+        let pipe = hc.open_pipe(&target, &KEYS).expect("a pipe");
+        model.borrow_mut().wedged = true;
+        hc.close_pipe(pipe);
+        assert_eq!(
+            hc.open_pipe(&target, &KEYS),
+            Err(Error::Timeout),
+            "{mode:?}"
+        );
+    }
 }
 
 #[test]
