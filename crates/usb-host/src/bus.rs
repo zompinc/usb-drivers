@@ -1235,7 +1235,17 @@ impl<H: Host> Bus<H> {
             speed,
             translator,
         };
-        self.enumerate(Parent::Hub { device, port }, &place)
+        let enumerated = self.enumerate(Parent::Hub { device, port }, &place);
+        if enumerated.is_err() {
+            // Left enabled, a device still in its default state would answer
+            // at address 0 beside the next one set up.
+            let _ = self.hc.control(
+                &target,
+                &hub::clear_port_feature(port, hub::PORT_ENABLE),
+                Data::None,
+            );
+        }
+        enumerated
     }
 
     fn port_status(&mut self, target: &Target, port: u8) -> Result<PortStatus, Error> {

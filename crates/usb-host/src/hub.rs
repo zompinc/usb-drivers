@@ -8,6 +8,8 @@ use crate::usb::{
 
 /// `PORT_RESET`.
 pub const PORT_RESET: u16 = 4;
+/// `PORT_ENABLE`, which a hub only clears: disable the port.
+pub const PORT_ENABLE: u16 = 1;
 /// `PORT_POWER`.
 pub const PORT_POWER: u16 = 8;
 /// `C_PORT_CONNECTION`.
