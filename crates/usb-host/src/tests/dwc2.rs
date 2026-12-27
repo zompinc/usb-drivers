@@ -719,6 +719,23 @@ fn a_slow_translator_is_asked_again_until_it_is_done() {
 }
 
 #[test]
+fn an_idle_keyboard_behind_a_hub_is_polled_once_a_frame() {
+    let (model, mut hc, hub, _) = behind_a_hub(std::vec![keyboard(Speed::Full)]);
+    reset_hub_port(&mut hc, &hub, 1);
+    let target = enumerate(&mut hc, &place(Speed::Full, 1, Some((1, 1))), 2);
+    let _ = hc.open_pipe(&target, &KEYS).expect("a pipe");
+    let splits = model.borrow().start_splits;
+    // Nothing to report: every poll is a NAK.
+    assert!(run_fast(&mut hc, 20).is_empty());
+    let polls = model.borrow().start_splits - splits;
+    assert!(
+        (19..=21).contains(&polls),
+        "{polls} start-splits in 20 frames"
+    );
+    no_violations(&model);
+}
+
+#[test]
 fn an_interrupt_split_its_frame_passes_by_is_polled_again() {
     let (model, mut hc, hub, indexes) = behind_a_hub(std::vec![keyboard(Speed::Full)]);
     reset_hub_port(&mut hc, &hub, 1);
