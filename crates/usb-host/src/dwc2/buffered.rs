@@ -19,7 +19,8 @@
 //! a start-split goes in microframes 0 to [`LAST_START`] of a frame, so its
 //! complete-splits, two to four microframes later as the translator's
 //! budget has them, fall in the same frame; one the frame has passed by is
-//! dropped, and the pipe polls again.
+//! dropped. A pipe is polled once a frame, a NAK or not: the translator's
+//! periodic budget has room for one, beside the other endpoints behind it.
 //!
 //! So such a pipe needs [`Controller::service`] every microframe or two
 //! (125 to 250 us): a start-split, its complete-split and the report each
@@ -262,19 +263,22 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     }
 
     /// Start pipe `pipe`'s next poll, unless it has stopped or, for a
-    /// split, the frame is too far on for its start-split: then it waits
-    /// for the next service.
+    /// split, the frame is too far on for its start-split or was polled in
+    /// already: then it waits for the next service. A split is polled once
+    /// a frame, as a translator's budget has it, even after a NAK.
     pub(super) fn arm_pipe(&mut self, pipe: usize, state: &mut Pipe) {
         state.phase = Phase::Idle;
         if state.halts > MAX_HALTS {
             return;
         }
         let next = self.next_frame();
-        if state.split != 0 && next & 7 > LAST_START {
+        let frame = next >> 3;
+        if state.split != 0 && (next & 7 > LAST_START || state.polled == Some(frame)) {
             return;
         }
         if self.begin_poll(pipe, state, next, false).is_ok() {
-            state.phase = Phase::Start { frame: next >> 3 };
+            state.phase = Phase::Start { frame };
+            state.polled = Some(frame);
         }
     }
 

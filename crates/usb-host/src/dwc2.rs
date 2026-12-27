@@ -398,8 +398,10 @@ struct Pipe {
     schedule: u32,
     /// In buffer DMA mode, `HCSPLT` for it, zero if it needs no split.
     split: u32,
-    /// In buffer DMA mode, what its channel is doing.
+    /// In buffer DMA mode, what its channel is doing, and for a split the
+    /// full frame it was last polled in.
     phase: buffered::Phase,
+    polled: Option<u32>,
 }
 
 /// Halts in a row after which a pipe is left stopped, as EHCI's.
@@ -936,6 +938,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             schedule,
             split: buffered::split_bits(target),
             phase: buffered::Phase::Idle,
+            polled: None,
         };
         if self.mode == Mode::Buffer {
             // What a start needs, now, rather than at each service after.
