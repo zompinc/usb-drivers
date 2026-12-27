@@ -1,7 +1,16 @@
-//! Synopsys's `DesignWare` USB 2.0 OTG controller (DWC2) as a host, in its
-//! descriptor DMA mode ("scatter/gather"): its reset into host mode, its one
-//! root port, control transfers, interrupt IN pipes, and isochronous
-//! endpoints (`isochronous`).
+//! Synopsys's `DesignWare` USB 2.0 OTG controller (DWC2) as a host: its
+//! reset into host mode, its one root port, control transfers, interrupt IN
+//! pipes, and isochronous endpoints (`isochronous`).
+//!
+//! It runs in one of two [`Mode`]s, chosen at [`Controller::start_in`] for
+//! as long as it runs. In descriptor DMA mode ("scatter/gather"), the
+//! default, the core walks lists of descriptors on its own; it cannot reach
+//! a full- or low-speed device behind a high-speed hub. In buffer DMA mode
+//! the driver starts every transaction itself (`buffered`), which reaches
+//! such a device through the hub's transaction translator, at the cost of
+//! the processor's time and of isochronous endpoints; an interrupt pipe
+//! through a translator needs [`Controller::service`] every microframe or
+//! two.
 //!
 //! # Channels and descriptors
 //!
@@ -26,10 +35,11 @@
 //!
 //! A split transaction -- a full- or low-speed device reached through a
 //! high-speed hub's transaction translator -- is not possible in descriptor
-//! DMA mode (Linux's `dwc2` driver says the same), so [`Host::open`] refuses
-//! such a device with [`Error::Unsupported`]. A full- or low-speed device
-//! on the root port itself, and a high-speed device behind any number of
-//! high-speed hubs, are driven. Bulk transfers are not yet.
+//! DMA mode (Linux's `dwc2` driver says the same), so there [`Host::open`]
+//! refuses such a device with [`Error::Unsupported`]. A full- or low-speed
+//! device on the root port itself, and a high-speed device behind any
+//! number of high-speed hubs, are driven in both modes. Buffer DMA mode has
+//! no isochronous endpoints yet, and neither mode bulk transfers.
 //!
 //! The ESP32-P4's high-speed port fails a low-speed device's first
 //! transaction, under ESP-IDF's driver as well
@@ -64,6 +74,7 @@ use crate::iso::Buffers;
 use crate::usb::{Setup, Speed};
 use crate::{Clock, Dma, MILLISECOND, Parts, Registers, wait_for};
 
+mod buffered;
 mod isochronous;
 
 pub use isochronous::{ISO_HELD, ISO_MAX_PAGES, ISO_POOL_PAGES, ISO_QUEUED, MAX_ISOS};
@@ -354,6 +365,19 @@ const fn fifo_split(depth: u32, channels: u32) -> (u32, u32, u32) {
 // The controller
 // ---------------------------------------------------------------------------
 
+/// How the core moves data, for as long as it runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Mode {
+    /// The core walks lists of descriptors: little of the processor's time,
+    /// and isochronous endpoints; no full- or low-speed device behind a
+    /// high-speed hub.
+    #[default]
+    Descriptor,
+    /// The driver starts each transaction: any device behind any hub, and
+    /// no isochronous endpoints.
+    Buffer,
+}
+
 /// One interrupt pipe's bookkeeping.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Pipe {
@@ -369,6 +393,10 @@ struct Pipe {
     character: u32,
     /// `HCTSIZ`'s scheduling bits: the microframes it is polled in.
     schedule: u32,
+    /// In buffer DMA mode, `HCSPLT` for it, zero if it needs no split.
+    split: u32,
+    /// In buffer DMA mode, what its channel is doing.
+    phase: buffered::Phase,
 }
 
 /// Halts in a row after which a pipe is left stopped, as EHCI's.
@@ -380,6 +408,7 @@ pub struct Controller<R, D, C> {
     registers: R,
     memory: D,
     clock: C,
+    mode: Mode,
     /// How many channels the core has.
     channels: u32,
     /// Channels that would not halt: each must halt before it starts again.
@@ -393,17 +422,26 @@ pub struct Controller<R, D, C> {
 }
 
 impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
-    /// Reset the core into host mode, lay its memory out, and power its
-    /// root port.
+    /// [`Controller::start_in`] descriptor DMA mode.
+    ///
+    /// # Errors
+    ///
+    /// As [`Controller::start_in`].
+    pub fn start(parts: Parts<R, D, C>) -> Result<Self, (Error, Parts<R, D, C>)> {
+        Self::start_in(parts, Mode::Descriptor)
+    }
+
+    /// Reset the core into host mode, in `mode`, lay its memory out, and
+    /// power its root port.
     ///
     /// # Errors
     ///
     /// The error and the parts: [`Error::Unsupported`] for a core that is
-    /// not a DWC2, cannot be a host, or was built without descriptor DMA;
-    /// [`Error::Memory`] for memory too small or out of the controller's
-    /// reach; [`Error::Unresponsive`] for a core that would not reset or
-    /// switch to host mode.
-    pub fn start(parts: Parts<R, D, C>) -> Result<Self, (Error, Parts<R, D, C>)> {
+    /// not a DWC2, cannot be a host, or was built without the DMA `mode`
+    /// asks for; [`Error::Memory`] for memory too small or out of the
+    /// controller's reach; [`Error::Unresponsive`] for a core that would not
+    /// reset or switch to host mode.
+    pub fn start_in(parts: Parts<R, D, C>, mode: Mode) -> Result<Self, (Error, Parts<R, D, C>)> {
         let Parts {
             registers,
             memory,
@@ -414,6 +452,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             registers,
             memory,
             clock,
+            mode,
             channels,
             stuck: 0,
             pipes: [None; MAX_PIPES],
@@ -451,13 +490,20 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         } else {
             HCFG_CLOCK_48
         };
-        let hcfg = self.read(HCFG) & !HCFG_CLOCK_MASK;
-        self.write(HCFG, hcfg | clock | HCFG_DESCRIPTOR_DMA | HCFG_LIST_64);
+        let hcfg = self.read(HCFG) & !(HCFG_CLOCK_MASK | HCFG_DESCRIPTOR_DMA);
+        let lists = match self.mode {
+            Mode::Descriptor => HCFG_DESCRIPTOR_DMA | HCFG_LIST_64,
+            Mode::Buffer => 0,
+        };
+        self.write(HCFG, hcfg | clock | lists);
         self.size_fifos()?;
-        let frame_list = self.address(FRAME_LIST)?;
-        self.write(HFLBADDR, frame_list);
-        let hcfg = self.read(HCFG);
-        self.write(HCFG, hcfg | HCFG_PERIODIC);
+        // The frame list, which only descriptor DMA mode walks.
+        if self.mode == Mode::Descriptor {
+            let frame_list = self.address(FRAME_LIST)?;
+            self.write(HFLBADDR, frame_list);
+            let hcfg = self.read(HCFG);
+            self.write(HCFG, hcfg | HCFG_PERIODIC);
+        }
 
         self.write(GINTSTS, INT_ACKNOWLEDGE);
         self.write(GINTMSK, INT_PORT | INT_CHANNEL);
@@ -470,14 +516,15 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         Ok(())
     }
 
-    /// Whether this is a DWC2 that can be a host in descriptor DMA mode.
+    /// Whether this is a DWC2 that can be a host in its mode.
     fn check_core(&self) -> Result<(), Error> {
         let id = self.read(GSNPSID);
         let config = self.read(GHWCFG2);
         let ours = IDS.contains(&(id & ID_MASK));
         let host = !DEVICE_ONLY.contains(&(config & MODE_MASK));
         let dma = (config >> ARCHITECTURE_SHIFT) & 3 == INTERNAL_DMA;
-        let descriptors = self.read(GHWCFG4) & DESCRIPTOR_DMA_BUILT != 0;
+        let descriptors =
+            self.mode == Mode::Buffer || self.read(GHWCFG4) & DESCRIPTOR_DMA_BUILT != 0;
         if ours && host && dma && descriptors {
             Ok(())
         } else {
@@ -668,7 +715,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         if usize::from(target.max_packet) > MAX_CONTROL_PACKET {
             return Err(Error::Unsupported);
         }
-        refuse_split(target.speed, target.translator)?;
+        self.refuse_split(target)?;
         self.unstick(CONTROL_CHANNEL)?;
         self.memory.write_bytes(SETUP_BUFFER, &setup.bytes());
         self.memory.flush(SETUP_BUFFER, 8);
@@ -698,21 +745,31 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         Ok(moved)
     }
 
-    /// Run one stage of a control transfer on channel 0, a descriptor of
-    /// its own: the bytes it moved.
+    /// Run one stage of a control transfer on channel 0: the bytes it
+    /// moved.
     fn stage(&mut self, target: &Target, stage: Stage) -> Result<usize, Error> {
+        match self.mode {
+            Mode::Descriptor => self.listed_stage(target, stage),
+            Mode::Buffer => self.buffered_stage(target, stage),
+        }
+    }
+
+    /// [`Controller::stage`] in descriptor DMA mode, a descriptor of its
+    /// own.
+    fn listed_stage(&mut self, target: &Target, stage: Stage) -> Result<usize, Error> {
         let packet = usize::from(target.max_packet).max(8);
-        let (inward, length, pid, flags, buffer) = match stage {
-            Stage::Setup => (false, 8, PID_SETUP, DESC_SETUP, SETUP_BUFFER),
-            Stage::Data { inward, length } => (inward, length, PID_DATA1, 0, CONTROL_BUFFER),
-            Stage::Status { inward } => (inward, 0, PID_DATA1, 0, CONTROL_BUFFER),
-        };
-        // An IN descriptor asks for whole packets, and one for none.
-        let asked = if inward {
-            length.div_ceil(packet).max(1) * packet
+        let Plan {
+            inward,
+            length,
+            pid,
+            buffer,
+        } = stage.plan();
+        let flags = if matches!(stage, Stage::Setup) {
+            DESC_SETUP
         } else {
-            length
+            0
         };
+        let asked = asked(inward, length, packet);
         let asked_bits = u32::try_from(asked).map_err(|_| Error::TooLong)?;
         let address = self.address(buffer)?;
         self.memory.write32(CONTROL_LIST + DESC_BUFFER, address);
@@ -761,6 +818,17 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         self.write_channel(channel, HCTSIZ, size);
         self.write_channel(channel, HCDMA, address);
         self.write_channel(channel, HCCHAR, character | CHAR_ENABLE);
+        Ok(())
+    }
+
+    /// [`Error::Unsupported`] for a full- or low-speed device behind a
+    /// high-speed hub in descriptor DMA mode, which cannot split.
+    const fn refuse_split(&self, target: &Target) -> Result<(), Error> {
+        if matches!(self.mode, Mode::Descriptor)
+            && split_of(target.speed, target.translator).is_some()
+        {
+            return Err(Error::Unsupported);
+        }
         Ok(())
     }
 
@@ -841,7 +909,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         if length == 0 || length > PIPE_BYTES {
             return Err(Error::TooLong);
         }
-        refuse_split(target.speed, target.translator)?;
+        self.refuse_split(target)?;
         let pipe = self
             .pipes
             .iter()
@@ -856,18 +924,24 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         } else {
             0xFF
         };
-        let state = Pipe {
+        let mut state = Pipe {
             next: 0,
             length,
             halts: 0,
             pid: PID_DATA0,
             character,
             schedule,
+            split: buffered::split_bits(target),
+            phase: buffered::Phase::Idle,
         };
-        // Its channel runs before the frames ask for it, so one that will
-        // not start is never scheduled.
-        self.start_pipe(pipe, &state)?;
-        self.mark_frames(pipe_channel(pipe), true, 1);
+        if self.mode == Mode::Buffer {
+            self.arm_pipe(pipe, &mut state);
+        } else {
+            // Its channel runs before the frames ask for it, so one that
+            // will not start is never scheduled.
+            self.start_pipe(pipe, &state)?;
+            self.mark_frames(pipe_channel(pipe), true, 1);
+        }
         if let Some(slot) = self.pipes.get_mut(pipe) {
             *slot = Some(state);
         }
@@ -928,7 +1002,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     }
 
     fn close(&mut self, pipe: usize) -> bool {
-        self.mark_frames(pipe_channel(pipe), false, 1);
+        if self.mode == Mode::Descriptor {
+            self.mark_frames(pipe_channel(pipe), false, 1);
+        }
         let halted = self.halt_channel(pipe_channel(pipe));
         if let Some(slot) = self.pipes.get_mut(pipe) {
             *slot = None;
@@ -950,17 +1026,22 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             let Some(state) = self.pipes.get(pipe).copied().flatten() else {
                 continue;
             };
-            let channel = pipe_channel(pipe);
-            let interrupts = self.read_channel(channel, HCINT);
-            // The descriptors, after the halt that may say the last is done.
-            self.memory.barrier();
             let mut state = state;
-            while let Some(packet) = self.take(pipe, &mut state) {
-                receive(packet);
-            }
-            if interrupts & CH_HALTED != 0 {
-                self.write_channel(channel, HCINT, CH_ALL);
-                self.restart(pipe, &mut state, interrupts);
+            if self.mode == Mode::Buffer {
+                self.step_pipe(pipe, &mut state, &mut receive);
+            } else {
+                let channel = pipe_channel(pipe);
+                let interrupts = self.read_channel(channel, HCINT);
+                // The descriptors, after the halt that may say the last is
+                // done.
+                self.memory.barrier();
+                while let Some(packet) = self.take(pipe, &mut state) {
+                    receive(packet);
+                }
+                if interrupts & CH_HALTED != 0 {
+                    self.write_channel(channel, HCINT, CH_ALL);
+                    self.restart(pipe, &mut state, interrupts);
+                }
             }
             if let Some(slot) = self.pipes.get_mut(pipe) {
                 *slot = Some(state);
@@ -986,19 +1067,26 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         // The buffer, after the status that says it is filled.
         self.memory.barrier();
         let left = (status & DESC_BYTES_MASK) as usize;
-        let len = state.length.saturating_sub(left).min(PIPE_BYTES);
+        let packet = self.read_packet(pipe, state.next, state.length.saturating_sub(left));
+        state.next += 1;
+        state.halts = 0;
+        Some(packet)
+    }
+
+    /// The `len` bytes the controller wrote to buffer `which` of pipe
+    /// `pipe`, as a packet.
+    fn read_packet(&mut self, pipe: usize, which: usize, len: usize) -> Packet {
+        let len = len.min(PIPE_BYTES);
         let mut packet = Packet {
             pipe,
             bytes: [0; PIPE_BYTES],
             len,
         };
-        let buffer = pipe_buffer(pipe, state.next);
+        let buffer = pipe_buffer(pipe, which);
         self.memory.invalidate(buffer, len);
         self.memory
             .read_bytes(buffer, crate::head_mut(&mut packet.bytes, len));
-        state.next += 1;
-        state.halts = 0;
-        Some(packet)
+        packet
     }
 
     /// Start a pipe whose channel halted: at the toggle it left off at
@@ -1093,6 +1181,42 @@ enum Stage {
     Status { inward: bool },
 }
 
+/// What a stage moves: which way, how many bytes, from what toggle, and
+/// in which buffer.
+#[derive(Clone, Copy, Debug)]
+struct Plan {
+    inward: bool,
+    length: usize,
+    pid: u32,
+    buffer: usize,
+}
+
+impl Stage {
+    const fn plan(self) -> Plan {
+        let (inward, length, pid, buffer) = match self {
+            Stage::Setup => (false, 8, PID_SETUP, SETUP_BUFFER),
+            Stage::Data { inward, length } => (inward, length, PID_DATA1, CONTROL_BUFFER),
+            Stage::Status { inward } => (inward, 0, PID_DATA1, CONTROL_BUFFER),
+        };
+        Plan {
+            inward,
+            length,
+            pid,
+            buffer,
+        }
+    }
+}
+
+/// What a transfer of `length` bytes asks the core for: an IN one whole
+/// packets of `packet` bytes, and one for none.
+fn asked(inward: bool, length: usize, packet: usize) -> usize {
+    if inward {
+        length.div_ceil(packet).max(1) * packet
+    } else {
+        length
+    }
+}
+
 const fn channel_register(channel: u32, register: u32) -> u32 {
     CHANNELS + channel * 0x20 + register
 }
@@ -1117,14 +1241,14 @@ fn channel_character(target: &Target, number: u8, packet: usize, inward: bool, k
     character
 }
 
-/// [`Error::Unsupported`] for a full- or low-speed device behind a
-/// high-speed hub: it needs split transactions, which descriptor DMA cannot
-/// do.
-const fn refuse_split(speed: Speed, translator: Option<(u8, u8)>) -> Result<(), Error> {
-    if !matches!(speed, Speed::High) && translator.is_some() {
-        return Err(Error::Unsupported);
+/// The hub and port a full- or low-speed device behind a high-speed hub
+/// is reached through, by split transactions.
+const fn split_of(speed: Speed, translator: Option<(u8, u8)>) -> Option<(u8, u8)> {
+    if matches!(speed, Speed::High) {
+        None
+    } else {
+        translator
     }
-    Ok(())
 }
 
 /// The error a halted channel's interrupts and its descriptor's status say,
@@ -1178,10 +1302,13 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
         self.read(HPRT0)
     }
 
-    /// Nothing to do but refuse a split: a device in the default state
+    /// Nothing to do but refuse a split in descriptor DMA mode: a device in
+    /// the default state
     /// answers at address zero, and a channel is set up for each transfer.
     fn open(&mut self, place: &Place) -> Result<Target, Error> {
-        refuse_split(place.speed, place.translator)?;
+        if self.mode == Mode::Descriptor && split_of(place.speed, place.translator).is_some() {
+            return Err(Error::Unsupported);
+        }
         Ok(place.default_target())
     }
 

@@ -54,8 +54,7 @@ use super::{
     BASE_AREA_BYTES, CH_ALL, CH_HALTED, CHAR_ENABLE, CHAR_TRANSACTIONS_MASK,
     CHAR_TRANSACTIONS_SHIFT, COUNTER_BITS, COUNTER_MASK, Controller, DESC_ACTIVE, DESC_BUFFER,
     DESC_STATUS_MASK, DESC_STATUS_SHIFT, DESCRIPTOR, Error, FIRST_ISO_LIST, HCCHAR, HCINT,
-    MAX_PIPES, NTD_SHIFT, PAGE, PID_DATA0, PID_SHIFT, TYPE_ISOCHRONOUS, channel_character,
-    refuse_split,
+    MAX_PIPES, Mode, NTD_SHIFT, PAGE, PID_DATA0, PID_SHIFT, TYPE_ISOCHRONOUS, channel_character,
 };
 use crate::host::{Endpoint, ISO_BYTES, Target};
 use crate::iso::{Buffers, Held, Schedule, Stream, gone_by};
@@ -218,7 +217,11 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         endpoint: &Endpoint,
         inward: bool,
     ) -> Result<usize, Error> {
-        refuse_split(target.speed, target.translator)?;
+        // Buffer DMA mode has none yet; descriptor DMA mode cannot split.
+        if self.mode == Mode::Buffer {
+            return Err(Error::Unsupported);
+        }
+        self.refuse_split(target)?;
         let high = match target.speed {
             Speed::High => true,
             Speed::Full => false,

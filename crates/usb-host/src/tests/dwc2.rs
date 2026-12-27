@@ -1,13 +1,14 @@
-//! The DWC2 driver against its model: bring-up into host mode, the root
-//! port, control transfers a stage at a time, interrupt pipes restarted as
-//! their lists run out, devices behind a high-speed hub, and buffers the
-//! processor caches.
+//! The DWC2 driver against its model, in both modes: bring-up into host
+//! mode, the root port, control transfers a stage at a time, interrupt
+//! pipes restarted as their lists run out (or polled a packet at a time),
+//! devices behind a high-speed hub -- a full- or low-speed one through its
+//! translator in buffer DMA mode -- and buffers the processor caches.
 
 use std::vec::Vec;
 
 use super::model::dwc2::{Dwc2, Memory, Regs, Shared, Time};
 use super::model::{keyboard, sem_keyboard, usb2514b};
-use crate::dwc2::{BASE_AREA_BYTES, Controller, MAX_PIPES, PIPE_DESCRIPTORS};
+use crate::dwc2::{BASE_AREA_BYTES, Controller, MAX_PIPES, Mode, PIPE_DESCRIPTORS};
 use crate::host::{Data, Endpoint, Error, Host, Packet, Place, RootReset, Target};
 use crate::usb::{CONFIGURATION, DEVICE, Setup, Speed};
 use crate::{Clock, MILLISECOND, Parts};
@@ -28,14 +29,20 @@ fn parts(model: &Shared) -> Parts<Regs<Dwc2>, Memory<Dwc2>, Time<Dwc2>> {
     }
 }
 
+const MODES: [Mode; 2] = [Mode::Descriptor, Mode::Buffer];
+
 fn start(model: &Shared) -> Hc {
-    Controller::start(parts(model))
+    start_in(model, Mode::Descriptor)
+}
+
+fn start_in(model: &Shared, mode: Mode) -> Hc {
+    Controller::start_in(parts(model), mode)
         .map_err(|(error, _)| error)
         .expect("the controller starts")
 }
 
-fn start_error(model: &Shared) -> Option<Error> {
-    Controller::start(parts(model))
+fn start_error(model: &Shared, mode: Mode) -> Option<Error> {
+    Controller::start_in(parts(model), mode)
         .err()
         .map(|(error, _)| error)
 }
@@ -72,6 +79,11 @@ fn enumerate(hc: &mut Hc, place: &Place, address: u8) -> Target {
 /// The model with `device` on the root port, and the controller with it
 /// reset, addressed and configured.
 fn board(device: super::model::Device) -> (Shared, Hc, Target, usize) {
+    board_in(device, Mode::Descriptor)
+}
+
+/// As [`board`], the controller in `mode`.
+fn board_in(device: super::model::Device, mode: Mode) -> (Shared, Hc, Target, usize) {
     let model = Dwc2::new();
     let speed = device.speed;
     let index = {
@@ -80,7 +92,7 @@ fn board(device: super::model::Device) -> (Shared, Hc, Target, usize) {
         m.plug(index);
         index
     };
-    let mut hc = start(&model);
+    let mut hc = start_in(&model, mode);
     assert_eq!(hc.reset_root_port(), RootReset::Ready(speed));
     hc.clear_root_changes();
     let target = enumerate(&mut hc, &place(speed, 0, None), 1);
@@ -89,9 +101,19 @@ fn board(device: super::model::Device) -> (Shared, Hc, Target, usize) {
 
 /// Let `millis` frames go by, serving the controller each: the packets.
 fn run(hc: &mut Hc, millis: u64) -> Vec<Packet> {
+    serve(hc, millis, MILLISECOND)
+}
+
+/// Let `millis` frames go by, serving the controller every microframe, as
+/// a pipe through a translator needs: the packets.
+fn run_fast(hc: &mut Hc, millis: u64) -> Vec<Packet> {
+    serve(hc, millis * 8, MILLISECOND / 8)
+}
+
+fn serve(hc: &mut Hc, times: u64, every: u64) -> Vec<Packet> {
     let mut packets = Vec::new();
-    for _ in 0..millis {
-        hc.clock().sleep_nanos(MILLISECOND);
+    for _ in 0..times {
+        hc.clock().sleep_nanos(every);
         hc.service(|packet| packets.push(packet)).expect("served");
     }
     packets
@@ -133,8 +155,23 @@ fn a_core_that_is_not_a_dwc2_cannot_host_or_has_no_descriptor_dma_is_refused() {
     for change in cases {
         let model = Dwc2::new();
         change(&mut model.borrow_mut());
-        assert_eq!(start_error(&model), Some(Error::Unsupported));
+        assert_eq!(
+            start_error(&model, Mode::Descriptor),
+            Some(Error::Unsupported)
+        );
     }
+}
+
+#[test]
+fn a_core_without_descriptor_dma_comes_up_in_buffer_dma_mode() {
+    let model = Dwc2::new();
+    model.borrow_mut().hwcfg4 &= !(1 << 30);
+    let _hc = start_in(&model, Mode::Buffer);
+    let m = model.borrow();
+    assert_eq!(m.hcfg & (1 << 23), 0, "no descriptor DMA");
+    assert_eq!(m.hcfg & (1 << 26), 0, "no frame list");
+    assert!(m.powered());
+    assert!(m.violations.is_empty(), "{:?}", m.violations);
 }
 
 #[test]
@@ -145,7 +182,7 @@ fn too_little_memory_is_refused() {
         .area
         .memory
         .truncate(BASE_AREA_BYTES - 4096);
-    assert_eq!(start_error(&model), Some(Error::Memory));
+    assert_eq!(start_error(&model, Mode::Descriptor), Some(Error::Memory));
 }
 
 #[test]
@@ -175,8 +212,10 @@ fn a_root_port_reset_finds_a_device_of_each_speed_with_its_frame_interval() {
 
 #[test]
 fn control_transfers_read_a_configuration_longer_than_a_packet() {
-    for device in [keyboard(Speed::High), keyboard(Speed::Full), sem_keyboard()] {
-        let (model, mut hc, target, index) = board(device);
+    for (mode, device) in MODES.into_iter().flat_map(|mode| {
+        [keyboard(Speed::High), keyboard(Speed::Full), sem_keyboard()].map(|device| (mode, device))
+    }) {
+        let (model, mut hc, target, index) = board_in(device, mode);
         let mut config = [0; 128];
         let total = model.borrow().world.devices[index].configuration.len();
         let got = hc
@@ -198,75 +237,83 @@ fn control_transfers_read_a_configuration_longer_than_a_packet() {
 
 #[test]
 fn a_control_out_data_stage_reaches_the_device() {
-    let (model, mut hc, target, index) = board(keyboard(Speed::Full));
-    // SET_REPORT, an output report: the LEDs.
-    let setup = Setup {
-        request_type: 0x21,
-        request: 0x09,
-        value: 0x0200,
-        index: 0,
-        length: 1,
-    };
-    let _ = hc
-        .control(&target, &setup, Data::Out(&[0b101]))
-        .expect("sent");
-    assert_eq!(
-        model.borrow().world.devices[index].outputs,
-        [(0, 0x0200, std::vec![0b101])]
-    );
-    no_violations(&model);
+    for mode in MODES {
+        let (model, mut hc, target, index) = board_in(keyboard(Speed::Full), mode);
+        // SET_REPORT, an output report: the LEDs.
+        let setup = Setup {
+            request_type: 0x21,
+            request: 0x09,
+            value: 0x0200,
+            index: 0,
+            length: 1,
+        };
+        let _ = hc
+            .control(&target, &setup, Data::Out(&[0b101]))
+            .expect("sent");
+        assert_eq!(
+            model.borrow().world.devices[index].outputs,
+            [(0, 0x0200, std::vec![0b101])]
+        );
+        no_violations(&model);
+    }
 }
 
 #[test]
 fn a_stalled_request_fails_and_the_next_one_works() {
-    let (model, mut hc, target, index) = board(keyboard(Speed::Full));
-    model.borrow_mut().world.devices[index]
-        .stall
-        .push((0x80, 6));
-    let mut bytes = [0; 18];
-    let request = Setup::get_descriptor(DEVICE, 0, 0, 18);
-    assert_eq!(
-        hc.control(&target, &request, Data::In(&mut bytes)),
-        Err(Error::Stall)
-    );
-    model.borrow_mut().world.devices[index].stall.clear();
-    assert_eq!(hc.control(&target, &request, Data::In(&mut bytes)), Ok(18));
-    no_violations(&model);
+    for mode in MODES {
+        let (model, mut hc, target, index) = board_in(keyboard(Speed::Full), mode);
+        model.borrow_mut().world.devices[index]
+            .stall
+            .push((0x80, 6));
+        let mut bytes = [0; 18];
+        let request = Setup::get_descriptor(DEVICE, 0, 0, 18);
+        assert_eq!(
+            hc.control(&target, &request, Data::In(&mut bytes)),
+            Err(Error::Stall)
+        );
+        model.borrow_mut().world.devices[index].stall.clear();
+        assert_eq!(hc.control(&target, &request, Data::In(&mut bytes)), Ok(18));
+        no_violations(&model);
+    }
 }
 
 #[test]
 fn a_device_that_is_gone_fails_its_transfer() {
-    let (model, mut hc, target, _) = board(keyboard(Speed::Full));
-    model.borrow_mut().unplug();
-    let mut bytes = [0; 8];
-    let result = hc.control(
-        &target,
-        &Setup::get_descriptor(DEVICE, 0, 0, 8),
-        Data::In(&mut bytes),
-    );
-    assert_eq!(result, Err(Error::Transaction));
-    assert!(!hc.root_port().connected && hc.root_port().changed);
+    for mode in MODES {
+        let (model, mut hc, target, _) = board_in(keyboard(Speed::Full), mode);
+        model.borrow_mut().unplug();
+        let mut bytes = [0; 8];
+        let result = hc.control(
+            &target,
+            &Setup::get_descriptor(DEVICE, 0, 0, 8),
+            Data::In(&mut bytes),
+        );
+        assert_eq!(result, Err(Error::Transaction));
+        assert!(!hc.root_port().connected && hc.root_port().changed);
+    }
 }
 
 #[test]
 fn a_channel_that_will_not_halt_is_not_started_again_until_it_does() {
-    let (model, mut hc, target, _) = board(keyboard(Speed::Full));
-    let request = Setup::get_descriptor(DEVICE, 0, 0, 18);
-    let mut bytes = [0; 18];
-    model.borrow_mut().wedged = true;
-    assert_eq!(
-        hc.control(&target, &request, Data::In(&mut bytes)),
-        Err(Error::Timeout)
-    );
-    let transfers = model.borrow().transfers;
-    assert_eq!(
-        hc.control(&target, &request, Data::In(&mut bytes)),
-        Err(Error::Timeout)
-    );
-    assert_eq!(model.borrow().transfers, transfers, "nothing more was sent");
-    model.borrow_mut().wedged = false;
-    assert_eq!(hc.control(&target, &request, Data::In(&mut bytes)), Ok(18));
-    no_violations(&model);
+    for mode in MODES {
+        let (model, mut hc, target, _) = board_in(keyboard(Speed::Full), mode);
+        let request = Setup::get_descriptor(DEVICE, 0, 0, 18);
+        let mut bytes = [0; 18];
+        model.borrow_mut().wedged = true;
+        assert_eq!(
+            hc.control(&target, &request, Data::In(&mut bytes)),
+            Err(Error::Timeout)
+        );
+        let transfers = model.borrow().transfers;
+        assert_eq!(
+            hc.control(&target, &request, Data::In(&mut bytes)),
+            Err(Error::Timeout)
+        );
+        assert_eq!(model.borrow().transfers, transfers, "nothing more was sent");
+        model.borrow_mut().wedged = false;
+        assert_eq!(hc.control(&target, &request, Data::In(&mut bytes)), Ok(18));
+        no_violations(&model);
+    }
 }
 
 #[test]
@@ -297,8 +344,10 @@ fn a_target_the_driver_cannot_serve_is_refused() {
 
 #[test]
 fn an_interrupt_pipe_delivers_every_report_in_order_across_restarts() {
-    for device in [keyboard(Speed::High), keyboard(Speed::Full), sem_keyboard()] {
-        let (model, mut hc, target, index) = board(device);
+    for (mode, device) in MODES.into_iter().flat_map(|mode| {
+        [keyboard(Speed::High), keyboard(Speed::Full), sem_keyboard()].map(|device| (mode, device))
+    }) {
+        let (model, mut hc, target, index) = board_in(device, mode);
         let pipe = hc.open_pipe(&target, &KEYS).expect("a pipe");
         // More than a list holds, so the channel runs out and starts again,
         // its toggle carried over.
@@ -316,18 +365,20 @@ fn an_interrupt_pipe_delivers_every_report_in_order_across_restarts() {
 
 #[test]
 fn a_pipe_that_keeps_stalling_stops_and_one_that_stalls_once_recovers() {
-    let (model, mut hc, target, index) = board(keyboard(Speed::Full));
-    let pipe = hc.open_pipe(&target, &KEYS).expect("a pipe");
-    model.borrow_mut().stall_next = 1;
-    model.borrow_mut().report(index, 1, &key(4));
-    let packets = run(&mut hc, 10);
-    assert_eq!(packets.len(), 1, "the report after the stall");
-    assert!(!hc.pipe_stopped(pipe));
+    for mode in MODES {
+        let (model, mut hc, target, index) = board_in(keyboard(Speed::Full), mode);
+        let pipe = hc.open_pipe(&target, &KEYS).expect("a pipe");
+        model.borrow_mut().stall_next = 1;
+        model.borrow_mut().report(index, 1, &key(4));
+        let packets = run(&mut hc, 10);
+        assert_eq!(packets.len(), 1, "the report after the stall");
+        assert!(!hc.pipe_stopped(pipe));
 
-    model.borrow_mut().world.devices[index].stall_interrupts = true;
-    let _ = run(&mut hc, 20);
-    assert!(hc.pipe_stopped(pipe));
-    no_violations(&model);
+        model.borrow_mut().world.devices[index].stall_interrupts = true;
+        let _ = run(&mut hc, 20);
+        assert!(hc.pipe_stopped(pipe));
+        no_violations(&model);
+    }
 }
 
 #[test]
@@ -361,11 +412,27 @@ fn a_closed_pipe_leaves_the_frames_and_its_channel_stops() {
 
 #[test]
 fn pipes_run_out_at_max_pipes() {
-    let (model, mut hc, target, _) = board(keyboard(Speed::High));
-    for _ in 0..MAX_PIPES {
-        let _ = hc.open_pipe(&target, &KEYS).expect("a pipe");
+    for mode in MODES {
+        let (model, mut hc, target, _) = board_in(keyboard(Speed::High), mode);
+        for _ in 0..MAX_PIPES {
+            let _ = hc.open_pipe(&target, &KEYS).expect("a pipe");
+        }
+        assert_eq!(hc.open_pipe(&target, &KEYS), Err(Error::NoPipe));
+        no_violations(&model);
     }
-    assert_eq!(hc.open_pipe(&target, &KEYS), Err(Error::NoPipe));
+}
+
+#[test]
+fn a_closed_pipe_in_buffer_dma_mode_stops_its_channel() {
+    let (model, mut hc, target, index) = board_in(keyboard(Speed::High), Mode::Buffer);
+    let pipe = hc.open_pipe(&target, &KEYS).expect("a pipe");
+    hc.close_pipe(pipe);
+    assert!(!model.borrow().running(pipe + 1));
+    model.borrow_mut().report(index, 1, &key(9));
+    assert!(run(&mut hc, 5).is_empty());
+    let again = hc.open_pipe(&target, &KEYS).expect("the slot again");
+    assert_eq!(again, pipe);
+    assert_eq!(run(&mut hc, 5).len(), 1);
     no_violations(&model);
 }
 
@@ -432,14 +499,161 @@ fn a_high_speed_hub_reaches_a_high_speed_device_and_refuses_a_full_speed_one() {
 
 #[test]
 fn shutdown_halts_every_channel_and_powers_the_port_off() {
-    let (model, mut hc, target, _) = board(keyboard(Speed::Full));
+    for mode in MODES {
+        let (model, mut hc, target, _) = board_in(keyboard(Speed::Full), mode);
+        let pipe = hc.open_pipe(&target, &KEYS).expect("a pipe");
+        let _parts = hc
+            .shutdown()
+            .map_err(|_| "a channel would not halt")
+            .expect("stopped");
+        let m = model.borrow();
+        assert!(!m.running(pipe + 1));
+        assert!(!m.powered());
+        assert!(m.violations.is_empty(), "{:?}", m.violations);
+    }
+}
+
+/// The model with a high-speed hub on the root port and `devices` on its
+/// ports from 1, the controller in buffer DMA mode with the hub addressed
+/// as 1: the model, the controller, the hub, and the devices' indexes.
+fn behind_a_hub(devices: Vec<super::model::Device>) -> (Shared, Hc, Target, Vec<usize>) {
+    let model = Dwc2::new();
+    let indexes = {
+        let mut m = model.borrow_mut();
+        let hub = m.add(usb2514b());
+        m.plug(hub);
+        devices
+            .into_iter()
+            .enumerate()
+            .map(|(port, device)| {
+                let index = m.add(device);
+                m.world.plug(hub, port + 1, index);
+                index
+            })
+            .collect()
+    };
+    let mut hc = start_in(&model, Mode::Buffer);
+    assert_eq!(hc.reset_root_port(), RootReset::Ready(Speed::High));
+    let hub = enumerate(&mut hc, &place(Speed::High, 0, None), 1);
+    (model, hc, hub, indexes)
+}
+
+#[test]
+fn buffer_dma_mode_reaches_full_and_low_speed_devices_through_a_hubs_translator() {
+    let (model, mut hc, hub, indexes) =
+        behind_a_hub(std::vec![keyboard(Speed::Full), sem_keyboard()]);
+    for (port, (&index, speed)) in indexes.iter().zip([Speed::Full, Speed::Low]).enumerate() {
+        let port = port as u8 + 1;
+        reset_hub_port(&mut hc, &hub, u16::from(port));
+        let address = port + 1;
+        let target = enumerate(
+            &mut hc,
+            &place(speed, u32::from(port), Some((1, port))),
+            address,
+        );
+        assert_eq!(model.borrow().world.devices[index].address, address);
+        // Longer than a packet: a split a packet at a time.
+        let mut config = [0; 128];
+        let got = hc
+            .control(
+                &target,
+                &Setup::get_descriptor(CONFIGURATION, 0, 0, 128),
+                Data::In(&mut config),
+            )
+            .expect("the configuration");
+        assert_eq!(
+            &config[..got],
+            &model.borrow().world.devices[index].configuration[..]
+        );
+        let pipe = hc.open_pipe(&target, &KEYS).expect("a pipe");
+        for n in 0..5 {
+            model.borrow_mut().report(index, 1, &key(n));
+        }
+        let packets = run_fast(&mut hc, 20);
+        let keys: Vec<u8> = packets.iter().map(|p| p.bytes[2]).collect();
+        assert_eq!(keys, [0, 1, 2, 3, 4], "{speed:?}");
+        assert!(packets.iter().all(|p| p.pipe == pipe && p.len == 8));
+        hc.close_pipe(pipe);
+    }
+    assert!(model.borrow().start_splits > 0);
+    no_violations(&model);
+}
+
+#[test]
+fn a_split_control_out_data_stage_reaches_the_device() {
+    let (model, mut hc, hub, indexes) = behind_a_hub(std::vec![keyboard(Speed::Full)]);
+    reset_hub_port(&mut hc, &hub, 1);
+    let target = enumerate(&mut hc, &place(Speed::Full, 1, Some((1, 1))), 2);
+    // SET_REPORT, an output report: the LEDs.
+    let setup = Setup {
+        request_type: 0x21,
+        request: 0x09,
+        value: 0x0200,
+        index: 0,
+        length: 1,
+    };
+    let _ = hc
+        .control(&target, &setup, Data::Out(&[0b101]))
+        .expect("sent");
+    assert_eq!(
+        model.borrow().world.devices[indexes[0]].outputs,
+        [(0, 0x0200, std::vec![0b101])]
+    );
+    no_violations(&model);
+}
+
+#[test]
+fn a_slow_translator_is_asked_again_until_it_is_done() {
+    let (model, mut hc, hub, indexes) = behind_a_hub(std::vec![keyboard(Speed::Full)]);
+    model.borrow_mut().translator_delay = 2;
+    reset_hub_port(&mut hc, &hub, 1);
+    let target = enumerate(&mut hc, &place(Speed::Full, 1, Some((1, 1))), 2);
+    let _ = hc.open_pipe(&target, &KEYS).expect("a pipe");
+    model.borrow_mut().report(indexes[0], 1, &key(3));
+    let packets = run_fast(&mut hc, 10);
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].bytes[2], 3);
+    no_violations(&model);
+}
+
+#[test]
+fn an_interrupt_split_its_frame_passes_by_is_polled_again() {
+    let (model, mut hc, hub, indexes) = behind_a_hub(std::vec![keyboard(Speed::Full)]);
+    reset_hub_port(&mut hc, &hub, 1);
+    let target = enumerate(&mut hc, &place(Speed::Full, 1, Some((1, 1))), 2);
     let pipe = hc.open_pipe(&target, &KEYS).expect("a pipe");
-    let _parts = hc
-        .shutdown()
-        .map_err(|_| "a channel would not halt")
-        .expect("stopped");
-    let m = model.borrow();
-    assert!(!m.running(pipe + 1));
-    assert!(!m.powered());
-    assert!(m.violations.is_empty(), "{:?}", m.violations);
+    // A translator that never has the answer in the frame: the report goes
+    // with it, as on a real one, and the pipe goes on polling. The device's
+    // next report comes at the toggle after, and is thrown away; the one
+    // after that arrives.
+    model.borrow_mut().translator_delay = 8;
+    model.borrow_mut().report(indexes[0], 1, &key(1));
+    assert!(run_fast(&mut hc, 10).is_empty());
+    assert!(!hc.pipe_stopped(pipe));
+    model.borrow_mut().translator_delay = 0;
+    for n in [2, 3, 4] {
+        model.borrow_mut().report(indexes[0], 1, &key(n));
+    }
+    let packets = run_fast(&mut hc, 10);
+    assert_eq!(
+        packets.iter().map(|p| p.bytes[2]).collect::<Vec<_>>(),
+        [3, 4]
+    );
+    assert!(!hc.pipe_stopped(pipe));
+    no_violations(&model);
+}
+
+#[test]
+fn buffer_dma_mode_has_no_isochronous_endpoints() {
+    let (model, mut hc, target, _) = board_in(keyboard(Speed::High), Mode::Buffer);
+    let microphone = Endpoint {
+        number: 6,
+        max_packet: 100,
+        interval: 1,
+    };
+    assert_eq!(
+        hc.open_iso(&target, &microphone, true),
+        Err(Error::Unsupported)
+    );
+    no_violations(&model);
 }
