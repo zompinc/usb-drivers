@@ -158,17 +158,27 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         if (next & 7) + parts(length) > LAST_PART + 1 {
             // No room left in this frame: it slips to the next, once; one
             // that slipped already is dropped.
-            if gap > state.step {
-                state.stream.pop();
-                state.pool.give(usize::from(packet.slot));
-                state.stream.miss();
-                state.last = Some(frame);
+            match state.slipped {
+                Some(slipped) if slipped != frame => {
+                    state.stream.pop();
+                    state.pool.give(usize::from(packet.slot));
+                    state.stream.miss();
+                    state.last = Some(frame);
+                    state.slipped = None;
+                }
+                Some(_) => {}
+                None => state.slipped = Some(frame),
             }
             return;
         }
-        // A frame or more went by with nothing sent: one interval missed,
-        // as in descriptor DMA mode, however long it was.
-        if gap >= 2 * state.step {
+        // A frame or more went by with nothing sent before it was due: one
+        // interval missed, as in descriptor DMA mode, however long it was.
+        // A slip is not.
+        let due = state
+            .slipped
+            .take()
+            .map_or(gap, |slipped| slipped.wrapping_sub(last) & frames);
+        if due >= 2 * state.step {
             state.stream.miss();
         }
         state.stream.pop();

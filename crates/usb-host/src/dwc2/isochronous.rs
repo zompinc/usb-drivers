@@ -176,11 +176,13 @@ pub(super) struct Iso {
     closing: bool,
     /// The packets queued.
     stream: Stream<Queued, ISO_QUEUED>,
-    /// In buffer DMA mode: its `HCSPLT`, the packet going out, and the
-    /// full frame the last one began in.
+    /// In buffer DMA mode: its `HCSPLT`, the packet going out, the full
+    /// frame the last one began in, and the frame the oldest found no room
+    /// in, if it did.
     split: u32,
     sending: Option<split::Sending>,
     last: Option<u32>,
+    slipped: Option<u32>,
     pool: Buffers<{ ISO_SLOTS / 32 }>,
     /// IN packets read and not taken: buffer and length.
     held: Held<ISO_HELD>,
@@ -299,6 +301,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             split,
             sending: None,
             last: None,
+            slipped: None,
             pool: Buffers::first(0),
             held: Held::new(),
         };
