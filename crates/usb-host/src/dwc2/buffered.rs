@@ -41,13 +41,13 @@ use crate::{Clock, Dma, Registers};
 
 /// `HCSPLT`: a split, a complete-split rather than a start-split, the
 /// whole payload in one, and the hub's address above its port's.
-const SPLIT_ENABLE: u32 = 1 << 31;
+pub(super) const SPLIT_ENABLE: u32 = 1 << 31;
 const SPLIT_COMPLETE: u32 = 1 << 16;
-const SPLIT_ALL: u32 = 3 << 14;
+pub(super) const SPLIT_ALL: u32 = 3 << 14;
 const SPLIT_HUB_SHIFT: u32 = 7;
 /// `HCCHAR`: a periodic transaction goes in an odd (micro)frame, or else
 /// in an even one.
-const CHAR_ODD_FRAME: u32 = 1 << 29;
+pub(super) const CHAR_ODD_FRAME: u32 = 1 << 29;
 /// `HCTSIZ` in this mode: the bytes, and the packets above them.
 const SIZE_MASK: u32 = 0x7_FFFF;
 const PACKETS_SHIFT: u32 = 19;
@@ -76,7 +76,7 @@ pub(super) enum Phase {
 
 /// What a halted channel's interrupts say.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Outcome {
+pub(super) enum Outcome {
     /// The transfer moved.
     Done,
     /// The translator took the start-split.
@@ -93,7 +93,7 @@ enum Outcome {
 
 /// What channel interrupts `interrupts` say, for a start-split if
 /// `starting`.
-const fn outcome(interrupts: u32, starting: bool) -> Outcome {
+pub(super) const fn outcome(interrupts: u32, starting: bool) -> Outcome {
     if interrupts & CH_STALL != 0 {
         Outcome::Failed(Error::Stall)
     } else if interrupts & CH_BABBLE != 0 {
@@ -126,7 +126,7 @@ pub(super) fn split_bits(target: &Target) -> u32 {
 }
 
 /// `HCTSIZ` for `bytes` in `packets` packets, from toggle `pid`.
-fn transfer_size(bytes: usize, packets: usize, pid: u32) -> Result<u32, Error> {
+pub(super) fn transfer_size(bytes: usize, packets: usize, pid: u32) -> Result<u32, Error> {
     let bytes = u32::try_from(bytes)
         .ok()
         .filter(|&bytes| bytes <= SIZE_MASK)
@@ -279,7 +279,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     }
 
     /// The (micro)frame after the one the controller is in.
-    fn next_frame(&self) -> u32 {
+    pub(super) fn next_frame(&self) -> u32 {
         self.frame_now().wrapping_add(1) & COUNTER_MASK
     }
 

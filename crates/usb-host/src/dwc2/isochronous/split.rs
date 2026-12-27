@@ -1,0 +1,179 @@
+//! A full-speed isochronous OUT endpoint behind a high-speed hub, in
+//! buffer DMA mode: each packet goes to the hub's transaction translator
+//! by start-splits alone, with no complete-split, and the translator sends
+//! it on in the full-speed frame after.
+//!
+//! A start-split carries at most [`SPLIT_BYTES`]: a larger packet, such as
+//! 1 ms of 48 kHz stereo (192 bytes), goes in parts in microframes one
+//! after the other -- the first, those between, the last -- each one the
+//! driver starts when the one before it is done. A packet begins at the
+//! first service due for it whose next microframe leaves room for all its
+//! parts by microframe [`LAST_PART`]; a part that would be late, the
+//! service having come too late for it, ends the packet there, and it
+//! counts as missed.
+//!
+//! So such an endpoint needs [`Controller::service`] (or its own calls)
+//! every microframe while a packet goes out: at 192 bytes, two in a row.
+//! Its packets queue as in descriptor DMA mode, up to [`ISO_QUEUED`]
+//! (62 ms at one a frame).
+//!
+//! [`ISO_QUEUED`]: super::ISO_QUEUED
+
+use super::super::buffered::{CHAR_ODD_FRAME, Outcome, SPLIT_ALL, outcome, transfer_size};
+use super::{Iso, Queued, iso_channel};
+use crate::dwc2::{CH_ALL, CH_HALTED, COUNTER_MASK, Controller, Error, HCINT, PID_DATA0};
+use crate::{Clock, Dma, Registers};
+
+/// The most one start-split carries.
+pub(super) const SPLIT_BYTES: usize = 188;
+/// The largest full-speed isochronous packet.
+pub(super) const FULL_BYTES: usize = 1023;
+/// The last microframe of a frame a part goes in.
+const LAST_PART: u32 = 5;
+/// `HCSPLT`'s part of the payload: in the middle, the last, the first, or
+/// all of it.
+const PART_MIDDLE: u32 = 0;
+const PART_END: u32 = 1 << 14;
+const PART_BEGIN: u32 = 2 << 14;
+
+/// A packet going out: its buffer and bytes, those sent, and the
+/// microframe its last part was started for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Sending {
+    slot: u16,
+    length: u16,
+    sent: u16,
+    at: u32,
+}
+
+/// Queue a packet of `length` bytes in buffer `slot` on `state`, to go
+/// when it is the oldest.
+pub(super) fn queue(state: &mut Iso, slot: usize, length: usize) -> Result<(), Error> {
+    let (Ok(slot), Ok(length)) = (u16::try_from(slot), u16::try_from(length)) else {
+        return Err(Error::TooLong);
+    };
+    state.stream.push(Queued {
+        slot,
+        at: 0,
+        length,
+    });
+    Ok(())
+}
+
+/// The parts a packet of `length` bytes goes in.
+const fn parts(length: usize) -> u32 {
+    let parts = length.div_ceil(SPLIT_BYTES);
+    if parts > 8 { 8 } else { parts as u32 }
+}
+
+impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
+    /// Move `iso` on: take the part its channel sent, start the next part
+    /// or the next packet due.
+    pub(super) fn step_split_iso(&mut self, iso: usize, state: &mut Iso) {
+        let channel = iso_channel(iso);
+        if let Some(sending) = state.sending {
+            let interrupts = self.read_channel(channel, HCINT);
+            if interrupts & CH_HALTED == 0 {
+                return;
+            }
+            self.write_channel(channel, HCINT, CH_ALL);
+            state.sending = None;
+            let sent = usize::from(sending.sent)
+                + usize::from(sending.length)
+                    .saturating_sub(usize::from(sending.sent))
+                    .min(SPLIT_BYTES);
+            let done = sent >= usize::from(sending.length);
+            match outcome(interrupts, true) {
+                Outcome::Started if done => state.pool.give(usize::from(sending.slot)),
+                Outcome::Started => {
+                    let next = Sending {
+                        sent: u16::try_from(sent).unwrap_or(u16::MAX),
+                        at: sending.at.wrapping_add(1) & COUNTER_MASK,
+                        ..sending
+                    };
+                    // Its microframe, or the one before: later, it is late.
+                    let now = self.frame_now();
+                    if (next.at.wrapping_sub(now) & COUNTER_MASK) <= 1
+                        && self.send_part(iso, state, next).is_ok()
+                    {
+                        return;
+                    }
+                    state.pool.give(usize::from(sending.slot));
+                    state.stream.miss();
+                }
+                _ => {
+                    state.pool.give(usize::from(sending.slot));
+                    state.stream.miss();
+                }
+            }
+        }
+        self.begin_split_packet(iso, state);
+    }
+
+    /// Start the oldest packet queued on `iso`, if one is due and the next
+    /// microframe leaves room for all its parts.
+    fn begin_split_packet(&mut self, iso: usize, state: &mut Iso) {
+        let Some(packet) = state.stream.oldest() else {
+            return;
+        };
+        let length = usize::from(packet.length);
+        let next = self.next_frame();
+        let frame = next >> 3;
+        if (next & 7) + parts(length) - 1 > LAST_PART {
+            return;
+        }
+        let frames = COUNTER_MASK >> 3;
+        if let Some(last) = state.last {
+            let gap = frame.wrapping_sub(last) & frames;
+            if gap < state.step {
+                return;
+            }
+            // The stream ran dry since: one interval missed, as in
+            // descriptor DMA mode, however long it was.
+            if gap >= 2 * state.step {
+                state.stream.miss();
+            }
+        }
+        state.stream.pop();
+        state.last = Some(frame);
+        let sending = Sending {
+            slot: packet.slot,
+            length: packet.length,
+            sent: 0,
+            at: next,
+        };
+        if self.send_part(iso, state, sending).is_err() {
+            state.pool.give(usize::from(packet.slot));
+            state.stream.miss();
+        }
+    }
+
+    /// Start the part of `sending` from its bytes sent, in its microframe.
+    fn send_part(&mut self, iso: usize, state: &mut Iso, sending: Sending) -> Result<(), Error> {
+        let channel = iso_channel(iso);
+        let (length, sent) = (usize::from(sending.length), usize::from(sending.sent));
+        let bytes = (length - sent.min(length)).min(SPLIT_BYTES);
+        let first = sent == 0;
+        let last = sent + bytes >= length;
+        let part = match (first, last) {
+            (true, true) => SPLIT_ALL,
+            (true, false) => PART_BEGIN,
+            (false, true) => PART_END,
+            (false, false) => PART_MIDDLE,
+        };
+        let split = (state.split & !SPLIT_ALL) | part;
+        let odd = if sending.at & 1 == 0 {
+            0
+        } else {
+            CHAR_ODD_FRAME
+        };
+        let buffer = state
+            .buffer(usize::from(sending.slot))
+            .ok_or(Error::Memory)?
+            + sent;
+        let size = transfer_size(bytes, 1, PID_DATA0)?;
+        self.start_channel(channel, state.character | odd, split, size, buffer)?;
+        state.sending = Some(sending);
+        Ok(())
+    }
+}

@@ -7,7 +7,7 @@
 use std::vec::Vec;
 
 use super::model::dwc2::{Dwc2, Memory, Regs, Shared, Time};
-use super::model::{keyboard, sem_keyboard, usb2514b};
+use super::model::{keyboard, sem_keyboard, sound_card, usb2514b};
 use crate::dwc2::{BASE_AREA_BYTES, Controller, MAX_PIPES, Mode, PIPE_DESCRIPTORS};
 use crate::host::{Data, Endpoint, Error, Host, Packet, Place, RootReset, Target};
 use crate::usb::{CONFIGURATION, DEVICE, Setup, Speed};
@@ -745,17 +745,144 @@ fn an_interrupt_split_its_frame_passes_by_is_polled_again() {
     no_violations(&model);
 }
 
+/// The sound card's playback endpoint: 1 ms of 48 kHz stereo a frame.
+const EARPIECE: Endpoint = Endpoint {
+    number: 5,
+    max_packet: 192,
+    interval: 1,
+};
+
+/// The sound card behind a hub, in buffer DMA mode, enumerated: the model,
+/// the controller and the card.
+fn card_behind_a_hub() -> (Shared, Hc, Target) {
+    let (model, mut hc, hub, _) = behind_a_hub(std::vec![sound_card()]);
+    reset_hub_port(&mut hc, &hub, 1);
+    let card = enumerate(&mut hc, &place(Speed::Full, 1, Some((1, 1))), 2);
+    (model, hc, card)
+}
+
+/// Packet `n` of `length` bytes: its number, then bytes counting from it.
+fn audio(n: usize, length: usize) -> Vec<u8> {
+    (0..length).map(|i| ((n + i) % 251) as u8).collect()
+}
+
+/// Keep `iso`'s queue full for `millis` frames, serving every
+/// `every` nanoseconds: the packets written.
+fn play(hc: &mut Hc, iso: usize, millis: u64, every: u64, length: usize) -> usize {
+    let mut sent = 0;
+    for _ in 0..millis * MILLISECOND / every {
+        while hc.iso_room(iso) > 0 {
+            assert!(hc.iso_write(iso, &audio(sent, length)));
+            sent += 1;
+        }
+        hc.clock().sleep_nanos(every);
+        hc.service(|_| {}).expect("served");
+    }
+    sent
+}
+
+fn played(model: &Shared) -> Vec<Vec<u8>> {
+    let m = model.borrow();
+    m.iso
+        .iter()
+        .find(|((_, endpoint), _)| *endpoint == 5)
+        .map(|(_, traffic)| traffic.received.clone())
+        .unwrap_or_default()
+}
+
 #[test]
-fn buffer_dma_mode_has_no_isochronous_endpoints() {
-    let (model, mut hc, target, _) = board_in(keyboard(Speed::High), Mode::Buffer);
+fn a_full_speed_card_behind_a_hub_plays_a_packet_a_frame_in_two_parts() {
+    let (model, mut hc, card) = card_behind_a_hub();
+    let earpiece = hc.open_iso(&card, &EARPIECE, false).expect("open");
+    let splits = model.borrow().start_splits;
+    let _ = play(&mut hc, earpiece, 50, MILLISECOND / 8, 192);
+    let got = played(&model);
+    assert!((45..=50).contains(&got.len()), "one a frame: {}", got.len());
+    assert!(got.iter().enumerate().all(|(n, p)| *p == audio(n, 192)));
+    // 188 bytes, then 4; the last packet's second may still be to come.
+    let parts = model.borrow().start_splits - splits;
+    let packets = u32::try_from(got.len()).expect("fits");
+    assert!((2 * packets..=2 * packets + 1).contains(&parts), "{parts}");
+    assert_eq!(hc.iso_missed(earpiece), 0);
+    let m = model.borrow();
+    assert_eq!(m.iso.values().map(|t| t.dry).sum::<u32>(), 0, "never dry");
+    assert_eq!(m.garbled, 0);
+    drop(m);
+    no_violations(&model);
+}
+
+#[test]
+fn a_packet_that_fits_one_start_split_goes_in_one() {
+    let (model, mut hc, card) = card_behind_a_hub();
+    let earpiece = hc.open_iso(&card, &EARPIECE, false).expect("open");
+    let splits = model.borrow().start_splits;
+    // 44.1 kHz: 176 bytes a frame.
+    let _ = play(&mut hc, earpiece, 20, MILLISECOND / 8, 176);
+    let got = played(&model);
+    assert!(got.len() >= 15, "{}", got.len());
+    assert!(got.iter().enumerate().all(|(n, p)| *p == audio(n, 176)));
+    assert_eq!(
+        model.borrow().start_splits - splits,
+        u32::try_from(got.len()).expect("fits")
+    );
+    no_violations(&model);
+}
+
+#[test]
+fn a_part_the_service_comes_too_late_for_ends_its_packet_as_missed() {
+    let (model, mut hc, card) = card_behind_a_hub();
+    let earpiece = hc.open_iso(&card, &EARPIECE, false).expect("open");
+    // Served every third microframe: a packet's second part is late.
+    let _ = play(&mut hc, earpiece, 20, 3 * MILLISECOND / 8, 192);
+    assert!(hc.iso_missed(earpiece) > 0);
+    // Served every microframe again: it plays.
+    let before = played(&model).len();
+    let _ = play(&mut hc, earpiece, 20, MILLISECOND / 8, 192);
+    assert!(played(&model).len() - before >= 15);
+    no_violations(&model);
+}
+
+#[test]
+fn a_closed_card_endpoint_stops_and_opens_again() {
+    let (model, mut hc, card) = card_behind_a_hub();
+    let earpiece = hc.open_iso(&card, &EARPIECE, false).expect("open");
+    let _ = play(&mut hc, earpiece, 5, MILLISECOND / 8, 192);
+    hc.close_iso(earpiece);
+    assert!(!model.borrow().running(1 + MAX_PIPES + earpiece));
+    let before = played(&model).len();
+    let _ = run_fast(&mut hc, 5);
+    assert_eq!(played(&model).len(), before, "nothing after closing");
+    let again = hc.open_iso(&card, &EARPIECE, false).expect("again");
+    let _ = play(&mut hc, again, 10, MILLISECOND / 8, 192);
+    assert!(played(&model).len() > before);
+    no_violations(&model);
+}
+
+#[test]
+fn buffer_dma_mode_has_isochronous_endpoints_only_out_through_a_translator() {
+    let (model, mut hc, card) = card_behind_a_hub();
     let microphone = Endpoint {
         number: 6,
         max_packet: 100,
         interval: 1,
     };
     assert_eq!(
-        hc.open_iso(&target, &microphone, true),
-        Err(Error::Unsupported)
+        hc.open_iso(&card, &microphone, true),
+        Err(Error::Unsupported),
+        "IN"
+    );
+    let large = Endpoint {
+        max_packet: 1024,
+        ..EARPIECE
+    };
+    assert_eq!(hc.open_iso(&card, &large, false), Err(Error::TooLong));
+    no_violations(&model);
+
+    let (model, mut hc, target, _) = board_in(keyboard(Speed::High), Mode::Buffer);
+    assert_eq!(
+        hc.open_iso(&target, &EARPIECE, false),
+        Err(Error::Unsupported),
+        "no translator"
     );
     no_violations(&model);
 }

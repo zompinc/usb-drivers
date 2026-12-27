@@ -223,6 +223,12 @@ pub(in crate::tests) struct Dwc2 {
     taken: Vec<u8>,
     /// Start-splits run.
     pub(in crate::tests) start_splits: u32,
+    /// Isochronous OUT parts a translator holds, by channel: the
+    /// microframe of the last, and the bytes so far.
+    parts: BTreeMap<usize, (u64, Vec<u8>)>,
+    /// Isochronous OUT packets a translator got only part of, which it
+    /// sends on garbled.
+    pub(in crate::tests) garbled: u32,
     /// Halt this many of the next interrupt transactions with NYET, as no
     /// device should.
     pub(in crate::tests) nyet_next: u32,
@@ -279,6 +285,8 @@ impl Dwc2 {
             staged: Vec::new(),
             taken: Vec::new(),
             start_splits: 0,
+            parts: BTreeMap::new(),
+            garbled: 0,
             nyet_next: 0,
             out_of_step: std::collections::BTreeSet::new(),
         }))
@@ -662,7 +670,9 @@ impl Dwc2 {
             }
         }
         if self.microframes % 8 == 7 {
-            let last = if self.high_speed() {
+            // In buffer DMA mode a stream is a full-speed one, a packet a
+            // frame through a translator.
+            let last = if self.high_speed() && !self.buffer_mode() {
                 self.microframes
             } else {
                 self.microframes / 8
@@ -1097,7 +1107,7 @@ impl Dwc2 {
             }
             let periodic = match (channel.character >> 18) & 3 {
                 0 => false,
-                3 => true,
+                1 | 3 => true,
                 _ => continue,
             };
             if periodic {
@@ -1117,6 +1127,9 @@ impl Dwc2 {
         let split = self.channels[n].split;
         if split != 0 && split & (1 << 31) == 0 {
             self.violation(format!("channel {n}: HCSPLT {split:#x} without its enable"));
+        }
+        if (self.channels[n].character >> 18) & 3 == 1 {
+            return self.iso_start_split(n);
         }
         if periodic && split == 0 && self.nyet_next > 0 {
             self.nyet_next -= 1;
@@ -1141,6 +1154,7 @@ impl Dwc2 {
     /// The device channel `n` reaches, checked for its speed and for a
     /// split that goes through its hub's translator, or none.
     fn split_device(&mut self, n: usize) -> Option<usize> {
+        let iso = (self.channels[n].character >> 18) & 3 == 1;
         let character = self.channels[n].character;
         let split = self.channels[n].split;
         let address = ((character >> 22) & 0x7F) as u8;
@@ -1174,7 +1188,7 @@ impl Dwc2 {
                         asked.0, asked.1
                     ));
                 }
-                if (split >> 14) & 3 != 3 {
+                if !iso && (split >> 14) & 3 != 3 {
                     self.violation(format!("channel {n}: a split of part of a payload"));
                 }
                 Some(device)
@@ -1326,6 +1340,75 @@ impl Dwc2 {
                 answer,
             },
         );
+        self.halt(n, INT_ACK);
+    }
+
+    /// An isochronous OUT start-split: the translator takes its part of
+    /// the packet, which must follow the part before it in the next
+    /// microframe, and sends the packet on once it has the last.
+    fn iso_start_split(&mut self, n: usize) {
+        let split = self.channels[n].split;
+        if split & (1 << 31) == 0 || split & (1 << 16) != 0 || self.inward(n) {
+            self.violation(format!(
+                "channel {n}: an isochronous transfer in buffer DMA mode with HCSPLT {split:#x}"
+            ));
+            return self.halt(n, INT_TRANSACTION);
+        }
+        let Some(device) = self.split_device(n) else {
+            return self.halt(n, INT_TRANSACTION);
+        };
+        self.start_splits += 1;
+        let asked = self.asked(n);
+        let size = self.channels[n].size;
+        if asked > 188 || (size >> 19) & 0x3FF != 1 {
+            self.violation(format!(
+                "channel {n}: an isochronous start-split of {asked} bytes"
+            ));
+        }
+        let microframe = self.microframes % 8;
+        if microframe > 5 {
+            self.violation(format!(
+                "channel {n}: an isochronous start-split in microframe {microframe}"
+            ));
+        }
+        let buffer = self.channels[n].dma;
+        let bytes = self.area.read_buffer(buffer, asked, &mut self.violations);
+        let now = self.microframes;
+        let first = matches!((split >> 14) & 3, 2 | 3);
+        if first && self.parts.remove(&n).is_some() {
+            self.garbled += 1;
+        }
+        let mut whole = if first {
+            Vec::new()
+        } else {
+            match self.parts.remove(&n) {
+                Some((at, held)) if at + 1 == now => held,
+                Some(_) => {
+                    self.garbled += 1;
+                    return self.halt(n, INT_ACK);
+                }
+                None => {
+                    self.violation(format!("channel {n}: a part with no first part before it"));
+                    return self.halt(n, INT_ACK);
+                }
+            }
+        };
+        whole.extend(bytes);
+        if matches!((split >> 14) & 3, 1 | 3) {
+            let endpoint = ((self.channels[n].character >> 11) & 0xF) as u8;
+            let packet = self.packet(n);
+            if whole.len() > packet {
+                self.violation(format!(
+                    "channel {n}: an isochronous packet of {} bytes, past {packet}",
+                    whole.len()
+                ));
+            }
+            let traffic = self.iso.entry((device, endpoint)).or_default();
+            traffic.moved(now / 8);
+            traffic.received.push(whole);
+        } else {
+            let _ = self.parts.insert(n, (now, whole));
+        }
         self.halt(n, INT_ACK);
     }
 
