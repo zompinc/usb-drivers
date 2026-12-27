@@ -877,6 +877,20 @@ fn a_packet_the_service_never_comes_in_time_to_start_is_dropped() {
 }
 
 #[test]
+fn a_stream_opened_late_in_a_frame_starts_in_the_next_with_none_missed() {
+    let (model, mut hc, card) = card_behind_a_hub();
+    let earpiece = hc.open_iso(&card, &EARPIECE, false).expect("open");
+    // First looked at in microframe 6: no room left for its two parts.
+    while model.borrow().microframes % 8 != 5 {
+        hc.clock().sleep_nanos(MILLISECOND / 8);
+    }
+    let _ = play(&mut hc, earpiece, 20, MILLISECOND / 8, 192);
+    assert_eq!(hc.iso_missed(earpiece), 0);
+    assert!(played(&model).len() >= 15);
+    no_violations(&model);
+}
+
+#[test]
 fn a_closed_card_endpoint_stops_and_opens_again() {
     let (model, mut hc, card) = card_behind_a_hub();
     let earpiece = hc.open_iso(&card, &EARPIECE, false).expect("open");
