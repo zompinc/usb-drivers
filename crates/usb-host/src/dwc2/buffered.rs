@@ -119,11 +119,9 @@ const fn outcome(interrupts: u32, starting: bool) -> Outcome {
 
 /// `HCSPLT` for `target`: zero for a device reached without a split.
 pub(super) fn split_bits(target: &Target) -> u32 {
+    // Hubs and ports past 127 were refused (`refuse_split`).
     split_of(target.speed, target.translator).map_or(0, |(hub, port)| {
-        SPLIT_ENABLE
-            | SPLIT_ALL
-            | (u32::from(hub & 0x7F) << SPLIT_HUB_SHIFT)
-            | u32::from(port & 0x7F)
+        SPLIT_ENABLE | SPLIT_ALL | (u32::from(hub) << SPLIT_HUB_SHIFT) | u32::from(port)
     })
 }
 
@@ -189,7 +187,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     }
 
     /// A control stage through a translator, a packet at a time, until it
-    /// has all its bytes or an IN packet comes short.
+    /// has all its bytes or an IN packet comes short: in
+    /// [`TRANSFER_PATIENCE`], however many packets it has.
     fn split_stage(
         &mut self,
         character: u32,
@@ -197,6 +196,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         plan: Plan,
         packet: usize,
     ) -> Result<usize, Error> {
+        let deadline = self.clock.now_nanos().saturating_add(TRANSFER_PATIENCE);
         let mut done = 0;
         let mut pid = plan.pid;
         loop {
@@ -211,7 +211,7 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                 buffer: plan.buffer + done,
                 ..plan
             };
-            let moved = self.split_packet(character, split, one)?;
+            let moved = self.split_packet(character, split, one, deadline)?;
             done += moved;
             pid = toggled(pid);
             if done >= plan.length || (plan.inward && moved < packet) {
@@ -221,12 +221,21 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     }
 
     /// One control packet through a translator: its start-split, then
-    /// complete-splits until it is done.
-    fn split_packet(&mut self, character: u32, split: u32, packet: Plan) -> Result<usize, Error> {
-        let deadline = self.clock.now_nanos().saturating_add(TRANSFER_PATIENCE);
+    /// complete-splits until it is done, or [`Error::Timeout`] past
+    /// `deadline`.
+    fn split_packet(
+        &mut self,
+        character: u32,
+        split: u32,
+        packet: Plan,
+        deadline: u64,
+    ) -> Result<usize, Error> {
         let mut complete = false;
         let mut errors = 0;
         loop {
+            if self.clock.now_nanos() >= deadline {
+                return Err(Error::Timeout);
+            }
             // A complete-split OUT carries nothing: its data went with the
             // start.
             let bytes = if complete && !packet.inward {
@@ -248,9 +257,6 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
                     complete = false;
                 }
                 Outcome::Failed(error) => return Err(error),
-            }
-            if self.clock.now_nanos() >= deadline {
-                return Err(Error::Timeout);
             }
         }
     }
@@ -344,7 +350,8 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             }
             Outcome::Started => self.complete_split(pipe, state, frame),
             // While the frame lasts; past it the translator has dropped it.
-            Outcome::Again if self.frame_now() >> 3 == frame => {
+            // A NYET with no split is no answer at all.
+            Outcome::Again if state.split != 0 && self.frame_now() >> 3 == frame => {
                 self.complete_split(pipe, state, frame);
             }
             Outcome::Again | Outcome::Restart | Outcome::Missed => {}

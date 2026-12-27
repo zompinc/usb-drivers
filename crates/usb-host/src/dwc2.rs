@@ -490,7 +490,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
         } else {
             HCFG_CLOCK_48
         };
-        let hcfg = self.read(HCFG) & !(HCFG_CLOCK_MASK | HCFG_DESCRIPTOR_DMA);
+        // A soft reset need not clear what a run in the other mode set.
+        let hcfg = self.read(HCFG)
+            & !(HCFG_CLOCK_MASK | HCFG_DESCRIPTOR_DMA | HCFG_LIST_64 | HCFG_PERIODIC);
         let lists = match self.mode {
             Mode::Descriptor => HCFG_DESCRIPTOR_DMA | HCFG_LIST_64,
             Mode::Buffer => 0,
@@ -711,8 +713,10 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     ) -> Result<usize, Error> {
         let length = data.checked(setup, CONTROL_BYTES)?;
         // An IN stage asks for whole packets: a larger one would let the
-        // controller write past the control buffer.
-        if usize::from(target.max_packet) > MAX_CONTROL_PACKET {
+        // controller write past the control buffer, and one not a power of
+        // two would leave a split's packets off the words its DMA needs.
+        let packet = usize::from(target.max_packet).max(8);
+        if packet > MAX_CONTROL_PACKET || !packet.is_power_of_two() {
             return Err(Error::Unsupported);
         }
         self.refuse_split(target)?;
@@ -822,14 +826,10 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
     }
 
     /// [`Error::Unsupported`] for a full- or low-speed device behind a
-    /// high-speed hub in descriptor DMA mode, which cannot split.
+    /// high-speed hub that cannot be reached: in descriptor DMA mode, which
+    /// cannot split, or through a hub or port `HCSPLT` cannot name.
     const fn refuse_split(&self, target: &Target) -> Result<(), Error> {
-        if matches!(self.mode, Mode::Descriptor)
-            && split_of(target.speed, target.translator).is_some()
-        {
-            return Err(Error::Unsupported);
-        }
-        Ok(())
+        refuse_split(self.mode, target.speed, target.translator)
     }
 
     /// Wait for channel `channel` to halt: its interrupts, acknowledged.
@@ -935,6 +935,9 @@ impl<R: Registers, D: Dma, C: Clock> Controller<R, D, C> {
             phase: buffered::Phase::Idle,
         };
         if self.mode == Mode::Buffer {
+            // What a start needs, now, rather than at each service after.
+            self.unstick(pipe_channel(pipe))?;
+            let _ = self.address(pipe_buffer(pipe, 0))?;
             self.arm_pipe(pipe, &mut state);
         } else {
             // Its channel runs before the frames ask for it, so one that
@@ -1241,6 +1244,22 @@ fn channel_character(target: &Target, number: u8, packet: usize, inward: bool, k
     character
 }
 
+/// The most a hub address or port number `HCSPLT` holds.
+const SPLIT_FIELD_MAX: u8 = 0x7F;
+
+/// [`Controller::refuse_split`], for a controller in `mode`.
+const fn refuse_split(mode: Mode, speed: Speed, translator: Option<(u8, u8)>) -> Result<(), Error> {
+    match (mode, split_of(speed, translator)) {
+        (_, None) => Ok(()),
+        (Mode::Buffer, Some((hub, port)))
+            if hub != 0 && hub <= SPLIT_FIELD_MAX && port != 0 && port <= SPLIT_FIELD_MAX =>
+        {
+            Ok(())
+        }
+        _ => Err(Error::Unsupported),
+    }
+}
+
 /// The hub and port a full- or low-speed device behind a high-speed hub
 /// is reached through, by split transactions.
 const fn split_of(speed: Speed, translator: Option<(u8, u8)>) -> Option<(u8, u8)> {
@@ -1302,13 +1321,11 @@ impl<R: Registers, D: Dma, C: Clock> Host for Controller<R, D, C> {
         self.read(HPRT0)
     }
 
-    /// Nothing to do but refuse a split in descriptor DMA mode: a device in
-    /// the default state
-    /// answers at address zero, and a channel is set up for each transfer.
+    /// Nothing to do but refuse a split it cannot make: a device in the
+    /// default state answers at address zero, and a channel is set up for
+    /// each transfer.
     fn open(&mut self, place: &Place) -> Result<Target, Error> {
-        if self.mode == Mode::Descriptor && split_of(place.speed, place.translator).is_some() {
-            return Err(Error::Unsupported);
-        }
+        refuse_split(self.mode, place.speed, place.translator)?;
         Ok(place.default_target())
     }
 
