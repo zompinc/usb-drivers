@@ -114,6 +114,22 @@ pub(super) struct Device {
     pub(super) stall: Vec<(u8, u8)>,
 }
 
+impl Device {
+    /// What a camera answers `request` about a control of one of its
+    /// entities with: for `GET_CUR`, what `SET_CUR` last set.
+    fn camera_control(&self, request: u8, value: u16, index: u16) -> Option<Vec<u8>> {
+        let said = (self.video.as_ref()?.controls.iter())
+            .find(|control| (control.0, control.1, control.2) == (request, value, index))
+            .map(|control| &control.3)?;
+        let set = (self.outputs.iter().rev())
+            .find(|(entity, control, _)| {
+                request == 0x81 && (u16::from(*entity), *control) == (index >> 8, value)
+            })
+            .map(|(_, _, bytes)| bytes);
+        Some(set.unwrap_or(said).clone())
+    }
+}
+
 /// A UVC camera's stream: frames of `frame_bytes`, each in packets with a
 /// two-byte payload header, the frame ID turning each frame and the last
 /// packet's end-of-frame bit set.
@@ -923,9 +939,16 @@ impl Model {
                 dev.expect_output = Some((index as u8, value));
                 Vec::new()
             }
-            // An audio control's `SET CUR`, to the entity in `wIndex`'s high
-            // byte.
+            // An audio or video control's `SET CUR`, to the entity in
+            // `wIndex`'s high byte.
             (0x21, 0x01) => {
+                // One of a camera's entities, that has no such control.
+                if dev.video.is_some()
+                    && index >> 8 != 0
+                    && dev.camera_control(0x81, value, index).is_none()
+                {
+                    return Err(());
+                }
                 dev.expect_output = Some(((index >> 8) as u8, value));
                 Vec::new()
             }
@@ -942,18 +965,7 @@ impl Model {
                 dev.video.as_ref().ok_or(())?.probe.clone()
             }
             // A question about a control of one of a camera's entities.
-            (0xA1, 0x81..=0x87) if dev.video.is_some() => {
-                let set = (dev.outputs.iter().rev())
-                    .find(|(entity, control, _)| {
-                        request == 0x81 && (u16::from(*entity), *control) == (index >> 8, value)
-                    })
-                    .map(|(_, _, bytes)| bytes);
-                let video = dev.video.as_ref().ok_or(())?;
-                let said = (video.controls.iter())
-                    .find(|control| (control.0, control.1, control.2) == (request, value, index))
-                    .map(|control| &control.3);
-                set.or(said).ok_or(())?.clone()
-            }
+            (0xA1, 0x81..=0x87) => dev.camera_control(request, value, index).ok_or(())?,
             (0x81, 6) if value == 0x2200 => {
                 if dev.stall_report_descriptor {
                     return Err(());
