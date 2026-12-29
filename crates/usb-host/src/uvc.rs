@@ -228,7 +228,12 @@ impl Camera {
                     };
                     format = None;
                     match interface.2 {
-                        VIDEO_CONTROL if control.is_none() => control = Some(d[2]),
+                        // The one before it had nothing to stream.
+                        VIDEO_CONTROL if streaming.is_none() && control != Some(d[2]) => {
+                            control = Some(d[2]);
+                            camera.version = 0;
+                            camera.terminal = None;
+                        }
                         VIDEO_STREAMING if streaming.is_none() && control.is_some() => {
                             streaming = Some(d[2]);
                         }
@@ -244,6 +249,7 @@ impl Camera {
                 (CS_INTERFACE, VIDEO_CONTROL)
                     if length >= 16
                         && d[2] == VC_INPUT_TERMINAL
+                        && d[3] != 0
                         && u16::from_le_bytes([d[4], d[5]]) == ITT_CAMERA
                         && d[14] > 0
                         && d[15] & HAS_AE_MODE != 0 =>
@@ -630,6 +636,8 @@ pub enum Error {
     NotCamera,
     /// The camera's probe answer was too short to read.
     Probe,
+    /// An answer about a camera control was short, or no value it can have.
+    Control,
     /// No alternate setting has packets and transactions the controller
     /// moves.
     NoBandwidth,

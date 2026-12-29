@@ -1670,7 +1670,10 @@ mod webcam {
         for (at, bytes) in [(3, vec![5, 0]), (4, vec![]), (4, vec![2, 0, 0, 0])] {
             let (bench, mut hc, webcam) = exposed(8, 0x0F);
             control(&bench, at, bytes);
-            assert!(webcam.manual_exposure(&mut hc, 166).is_err());
+            assert_eq!(
+                webcam.manual_exposure(&mut hc, 166),
+                Err(uvc::Error::Control)
+            );
             assert_eq!(settings(&bench), [], "still the camera's own");
         }
     }
@@ -1704,7 +1707,7 @@ mod webcam {
         for mode in [vec![], vec![0], vec![3], vec![0xFF]] {
             let (bench, mut hc, webcam) = exposed(1, 0x0F);
             control(&bench, 0, mode);
-            assert!(webcam.automatic_exposure(&mut hc).is_err());
+            assert_eq!(webcam.automatic_exposure(&mut hc), Err(uvc::Error::Control));
             assert_eq!(settings(&bench), []);
         }
     }
@@ -1714,8 +1717,9 @@ mod webcam {
         for request in [(0xA1, 0x84), (0x21, 0x01)] {
             let (bench, mut hc, webcam) = exposed(1, 0x0F);
             bench.0.borrow_mut().world.devices[0].stall.push(request);
-            assert_eq!(webcam.automatic_exposure(&mut hc), Err(Error::Stall));
-            assert_eq!(webcam.manual_exposure(&mut hc, 166), Err(Error::Stall));
+            let stalled = uvc::Error::Host(Error::Stall);
+            assert_eq!(webcam.automatic_exposure(&mut hc), Err(stalled));
+            assert_eq!(webcam.manual_exposure(&mut hc, 166), Err(stalled));
         }
     }
 }

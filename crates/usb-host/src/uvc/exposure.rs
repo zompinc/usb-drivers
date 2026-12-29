@@ -4,8 +4,8 @@
 //! A camera can keep these without power. One left on manual at its
 //! darkest gives a black picture until something sets it back.
 
-use super::{Terminal, Webcam, entity_request};
-use crate::host::{self, Data, Host};
+use super::{Error, GET_CUR, SET_CUR, Terminal, Webcam, entity_request};
+use crate::host::{Data, Host};
 use crate::usb::Setup;
 
 /// The camera terminal's controls (A.9.4).
@@ -30,9 +30,11 @@ const APERTURE_PRIORITY: u8 = 1 << 3;
 pub enum Automatic {
     /// The camera set its exposure time itself already.
     Already,
-    /// The time was set by hand; now the camera sets it.
+    /// The time was set by hand; the camera took the request to set it
+    /// itself.
     Set,
-    /// The camera has no way to set it itself, or none to ask for it.
+    /// The camera has no way to set it itself, or no control to ask for it.
+    /// Nothing changed.
     Missing,
 }
 
@@ -52,16 +54,18 @@ impl Webcam {
     ///
     /// # Errors
     ///
-    /// When a request fails.
-    pub fn automatic_exposure<H: Host>(&self, hc: &mut H) -> Result<Automatic, host::Error> {
+    /// [`Error::Host`] when a request fails, [`Error::Control`] when an
+    /// answer makes no sense. The camera is as it was then, unless it took
+    /// the last request without saying so.
+    pub fn automatic_exposure<H: Host>(&self, hc: &mut H) -> Result<Automatic, Error> {
         let Some(terminal) = self.camera.terminal else {
             return Ok(Automatic::Missing);
         };
-        let Some([now]) = self.read(hc, terminal, super::GET_CUR, AE_MODE)? else {
-            return Ok(Automatic::Missing);
-        };
-        if now != MANUAL && now != SHUTTER_PRIORITY {
-            return Ok(Automatic::Already);
+        let [now] = self.read(hc, terminal, GET_CUR, AE_MODE)?;
+        match now {
+            AUTO | APERTURE_PRIORITY => return Ok(Automatic::Already),
+            MANUAL | SHUTTER_PRIORITY => {}
+            _ => return Err(Error::Control),
         }
         let Some(mode) = self.mode(hc, terminal, [AUTO, APERTURE_PRIORITY])? else {
             return Ok(Automatic::Missing);
@@ -72,36 +76,36 @@ impl Webcam {
 
     /// Fix the camera's exposure at `time`, in 100 us units, or the nearest
     /// it takes. Automatic exposure can stretch a frame past its interval in
-    /// dim light, which lowers the frame rate. `None` when the camera has no
-    /// such control.
+    /// dim light, which lowers the frame rate. `None`, and nothing changed,
+    /// when the camera has no such control.
     ///
     /// # Errors
     ///
-    /// When a request fails. The camera may be on manual exposure then,
-    /// with the time it had.
-    pub fn manual_exposure<H: Host>(
-        &self,
-        hc: &mut H,
-        time: u32,
-    ) -> Result<Option<Manual>, host::Error> {
+    /// [`Error::Host`] when a request fails, [`Error::Control`] when an
+    /// answer makes no sense. The camera may be on manual exposure then, at
+    /// this time or the one it had: [`Webcam::automatic_exposure`] can undo
+    /// that, if the camera still answers.
+    pub fn manual_exposure<H: Host>(&self, hc: &mut H, time: u32) -> Result<Option<Manual>, Error> {
         let Some(terminal) = self.camera.terminal.filter(Terminal::has_time) else {
             return Ok(None);
         };
+        // Every question before the first change.
         let Some(mode) = self.mode(hc, terminal, [MANUAL, SHUTTER_PRIORITY])? else {
             return Ok(None);
         };
+        let mut read = |request| {
+            self.read(hc, terminal, request, EXPOSURE_TIME_ABSOLUTE)
+                .map(u32::from_le_bytes)
+        };
+        let (min, max) = (read(GET_MIN)?, read(GET_MAX)?);
+        if min > max {
+            return Err(Error::Control);
+        }
         self.write(hc, terminal, AE_MODE, [mode])?;
-        let mut read = |request| -> Result<Option<u32>, host::Error> {
-            let answer = self.read(hc, terminal, request, EXPOSURE_TIME_ABSOLUTE)?;
-            Ok(answer.map(u32::from_le_bytes))
-        };
-        let (Some(min), Some(max)) = (read(GET_MIN)?, read(GET_MAX)?) else {
-            return Ok(None);
-        };
-        let time = time.clamp(min, max.max(min)).to_le_bytes();
+        let time = time.clamp(min, max).to_le_bytes();
         self.write(hc, terminal, EXPOSURE_TIME_ABSOLUTE, time)?;
-        let now = self.read(hc, terminal, super::GET_CUR, EXPOSURE_TIME_ABSOLUTE)?;
-        Ok(now.map(|now| Manual {
+        let now = self.read(hc, terminal, GET_CUR, EXPOSURE_TIME_ABSOLUTE)?;
+        Ok(Some(Manual {
             time: u32::from_le_bytes(now),
             min,
             max,
@@ -114,23 +118,27 @@ impl Webcam {
         hc: &mut H,
         terminal: Terminal,
         wanted: [u8; 2],
-    ) -> Result<Option<u8>, host::Error> {
-        let modes = self.read(hc, terminal, GET_RES, AE_MODE)?;
-        Ok(modes.and_then(|[modes]| wanted.into_iter().find(|mode| modes & mode != 0)))
+    ) -> Result<Option<u8>, Error> {
+        let [modes] = self.read(hc, terminal, GET_RES, AE_MODE)?;
+        Ok(wanted.into_iter().find(|mode| modes & mode != 0))
     }
 
-    /// What `request` says of a control of `N` bytes, if it says all of it.
+    /// What `request` says of a control of `N` bytes: all of them.
     fn read<H: Host, const N: usize>(
         &self,
         hc: &mut H,
         terminal: Terminal,
         request: u8,
         selector: u8,
-    ) -> Result<Option<[u8; N]>, host::Error> {
+    ) -> Result<[u8; N], Error> {
         let mut answer = [0; N];
         let setup = self.ask::<N>(terminal, request, selector);
         let got = hc.control(self.target(), &setup, Data::In(&mut answer))?;
-        Ok((got == N).then_some(answer))
+        if got == N {
+            Ok(answer)
+        } else {
+            Err(Error::Control)
+        }
     }
 
     fn write<H: Host, const N: usize>(
@@ -139,10 +147,10 @@ impl Webcam {
         terminal: Terminal,
         selector: u8,
         bytes: [u8; N],
-    ) -> Result<(), host::Error> {
-        let setup = self.ask::<N>(terminal, super::SET_CUR, selector);
-        hc.control(self.target(), &setup, Data::Out(&bytes))
-            .map(|_| ())
+    ) -> Result<(), Error> {
+        let setup = self.ask::<N>(terminal, SET_CUR, selector);
+        let _ = hc.control(self.target(), &setup, Data::Out(&bytes))?;
+        Ok(())
     }
 
     const fn ask<const N: usize>(&self, terminal: Terminal, request: u8, selector: u8) -> Setup {
