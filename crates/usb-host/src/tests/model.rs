@@ -121,6 +121,9 @@ pub(super) struct Device {
 pub(super) struct Video {
     /// The probe the camera answers `GET_CUR` with.
     pub(super) probe: Vec<u8>,
+    /// What it answers about its entities' controls: the request, `wValue`,
+    /// `wIndex` and the bytes. `GET_CUR` says what `SET_CUR` last set.
+    pub(super) controls: Vec<(u8, u16, u16, Vec<u8>)>,
     pub(super) frame_bytes: usize,
     /// Bytes of the frame being sent so far.
     sent: usize,
@@ -935,7 +938,22 @@ impl Model {
             // `SET_INTERFACE`, which `setups` keeps.
             (0x01, 0x0B) => Vec::new(),
             // A camera's `GET_CUR` of its probe.
-            (0xA1, 0x81) if value == 0x0100 => dev.video.as_ref().ok_or(())?.probe.clone(),
+            (0xA1, 0x81) if value == 0x0100 && index >> 8 == 0 => {
+                dev.video.as_ref().ok_or(())?.probe.clone()
+            }
+            // A question about a control of one of a camera's entities.
+            (0xA1, 0x81..=0x87) if dev.video.is_some() => {
+                let set = (dev.outputs.iter().rev())
+                    .find(|(entity, control, _)| {
+                        request == 0x81 && (u16::from(*entity), *control) == (index >> 8, value)
+                    })
+                    .map(|(_, _, bytes)| bytes);
+                let video = dev.video.as_ref().ok_or(())?;
+                let said = (video.controls.iter())
+                    .find(|control| (control.0, control.1, control.2) == (request, value, index))
+                    .map(|control| &control.3);
+                set.or(said).ok_or(())?.clone()
+            }
             (0x81, 6) if value == 0x2200 => {
                 if dev.stall_report_descriptor {
                     return Err(());

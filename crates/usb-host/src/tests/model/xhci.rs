@@ -1791,7 +1791,8 @@ pub(in crate::tests) fn headset() -> Device {
 /// The Genius PC-W3 webcam, high-speed UVC 1.0: its video stream on
 /// isochronous IN 0x82, interface 1, whose probe answers that frames of
 /// `frame_bytes` need `payload` bytes a microframe. Its frames are sent
-/// whole, `frame_bytes` each.
+/// whole, `frame_bytes` each. Its camera terminal, 1, has manual exposure
+/// and aperture priority, and is on the latter.
 pub(in crate::tests) fn camera(frame_bytes: usize, payload: u32) -> Device {
     let mut camera = super::device(
         Speed::High,
@@ -1805,6 +1806,13 @@ pub(in crate::tests) fn camera(frame_bytes: usize, payload: u32) -> Device {
     probe[22..26].copy_from_slice(&payload.to_le_bytes());
     camera.video = Some(super::Video {
         probe,
+        controls: vec![
+            (0x81, 0x0200, 0x0100, vec![8]),
+            (0x84, 0x0200, 0x0100, vec![1 | 8]),
+            (0x81, 0x0400, 0x0100, 312_u32.to_le_bytes().to_vec()),
+            (0x82, 0x0400, 0x0100, 5_u32.to_le_bytes().to_vec()),
+            (0x83, 0x0400, 0x0100, 2500_u32.to_le_bytes().to_vec()),
+        ],
         frame_bytes,
         ..super::Video::default()
     });

@@ -15,12 +15,17 @@
 //! 1. Each packet starts with a payload header; [`Frames`] follows the
 //!    frame ID bit and the end-of-frame bit to tell where frames end.
 //!
-//! [`Webcam`] does all of this over any [`Host`].
+//! [`Webcam`] does all of this over any [`Host`], and sets the camera's
+//! exposure ([`Webcam::automatic_exposure`], [`Webcam::manual_exposure`]).
 //!
 //! From the USB Device Class Definition for Video Devices, 1.1 and 1.5.
 
 use crate::host::{self, Data, Endpoint, Host, Target};
 use crate::usb::{Setup, Speed};
+
+mod exposure;
+
+pub use exposure::{Automatic, Manual};
 
 const INTERFACE: u8 = 4;
 const ENDPOINT: u8 = 5;
@@ -32,6 +37,13 @@ const ISOCHRONOUS: u8 = 1;
 
 /// Video control interface descriptor subtypes (A.5).
 const VC_HEADER: u8 = 1;
+const VC_INPUT_TERMINAL: u8 = 2;
+/// The input terminal type of a camera (B.2).
+const ITT_CAMERA: u16 = 0x0201;
+/// The bits of a camera terminal's `bmControls` for its auto-exposure mode
+/// and its absolute exposure time.
+const HAS_AE_MODE: u8 = 1 << 1;
+const HAS_EXPOSURE_TIME: u8 = 1 << 3;
 /// Video streaming interface descriptor subtypes (A.6).
 const VS_INPUT_HEADER: u8 = 1;
 const VS_FORMAT_UNCOMPRESSED: u8 = 4;
@@ -136,6 +148,21 @@ impl Alternate {
     }
 }
 
+/// A camera terminal, the entity of the video control interface that stands
+/// for the lens and sensor, with an auto-exposure mode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Terminal {
+    id: u8,
+    /// The first byte of its `bmControls`.
+    controls: u8,
+}
+
+impl Terminal {
+    const fn has_time(&self) -> bool {
+        self.controls & HAS_EXPOSURE_TIME != 0
+    }
+}
+
 /// A camera's video function, as its configuration describes it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Camera {
@@ -147,6 +174,8 @@ pub struct Camera {
     pub endpoint: u8,
     /// `bcdUVC`, which sets the probe's length.
     pub version: u16,
+    /// What takes its exposure, if anything does.
+    terminal: Option<Terminal>,
     frames: [Frame; MAX_FRAMES],
     frame_count: usize,
     alternates: [Alternate; MAX_ALTERNATES],
@@ -166,6 +195,7 @@ impl Camera {
             streaming: 0,
             endpoint: 0,
             version: 0,
+            terminal: None,
             frames: [Frame::default(); MAX_FRAMES],
             frame_count: 0,
             alternates: [Alternate::default(); MAX_ALTERNATES],
@@ -208,6 +238,21 @@ impl Camera {
                 (CS_INTERFACE, VIDEO_CONTROL) if length >= 5 && d[2] == VC_HEADER => {
                     if control == Some(interface.0) && camera.version == 0 {
                         camera.version = u16::from_le_bytes([d[3], d[4]]);
+                    }
+                }
+                // Its control bits come after the lens's focal lengths.
+                (CS_INTERFACE, VIDEO_CONTROL)
+                    if length >= 16
+                        && d[2] == VC_INPUT_TERMINAL
+                        && u16::from_le_bytes([d[4], d[5]]) == ITT_CAMERA
+                        && d[14] > 0
+                        && d[15] & HAS_AE_MODE != 0 =>
+                {
+                    if control == Some(interface.0) && camera.terminal.is_none() {
+                        camera.terminal = Some(Terminal {
+                            id: d[3],
+                            controls: d[15],
+                        });
                     }
                 }
                 (CS_INTERFACE, VIDEO_STREAMING) if streaming == Some(interface.0) => {
@@ -444,23 +489,33 @@ pub const fn probe_length(version: u16) -> u16 {
 /// interface `interface`, with `length` bytes.
 #[must_use]
 pub const fn set_cur(selector: u8, interface: u8, length: u16) -> Setup {
-    Setup {
-        request_type: CLASS_OUT,
-        request: SET_CUR,
-        value: (selector as u16) << 8,
-        index: interface as u16,
-        length,
-    }
+    entity_request(SET_CUR, selector, 0, interface, length)
 }
 
 /// `GET_CUR` of control `selector` of streaming interface `interface`.
 #[must_use]
 pub const fn get_cur(selector: u8, interface: u8, length: u16) -> Setup {
+    entity_request(GET_CUR, selector, 0, interface, length)
+}
+
+/// `request` of control `selector` of `entity` of `interface`, whose own
+/// controls are entity 0's.
+const fn entity_request(
+    request: u8,
+    selector: u8,
+    entity: u8,
+    interface: u8,
+    length: u16,
+) -> Setup {
     Setup {
-        request_type: CLASS_IN,
-        request: GET_CUR,
+        request_type: if request & 0x80 == 0 {
+            CLASS_OUT
+        } else {
+            CLASS_IN
+        },
+        request,
         value: (selector as u16) << 8,
-        index: interface as u16,
+        index: u16::from_le_bytes([interface, entity]),
         length,
     }
 }

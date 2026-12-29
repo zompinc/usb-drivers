@@ -1355,7 +1355,7 @@ mod camera {
 /// descriptor, 1024 bytes a microframe.
 mod webcam {
     use super::*;
-    use crate::uvc::{self, Frames, Kind, Webcam};
+    use crate::uvc::{self, Automatic, Frames, Kind, Manual, Webcam};
 
     /// The camera, enumerated, with frames of `frame_bytes` that it says
     /// need `payload` bytes a microframe.
@@ -1594,5 +1594,124 @@ mod webcam {
             Err(uvc::Error::NotCamera)
         );
         assert_eq!(shared.borrow().slots_used(), 0, "released");
+    }
+
+    /// A camera whose exposure mode, `modes` of them there, is `now`.
+    fn exposed(now: u8, modes: u8) -> (Xhci, <Xhci as Bench>::Hc, Webcam) {
+        let (bench, hc, webcam) = board(20_000, 0x400);
+        control(&bench, 0, vec![now]);
+        control(&bench, 1, vec![modes]);
+        (bench, hc, webcam)
+    }
+
+    /// Have the camera's control number `at` of the model's answer `bytes`.
+    fn control(bench: &Xhci, at: usize, bytes: Vec<u8>) {
+        let mut model = bench.0.borrow_mut();
+        let video = model.world.devices[0].video.as_mut().expect("video");
+        video.controls[at].3 = bytes;
+    }
+
+    /// Every setting the camera got: the terminal, `wValue`, the bytes.
+    fn settings(bench: &Xhci) -> Vec<(u8, u16, Vec<u8>)> {
+        bench.0.borrow().world.devices[0].outputs.clone()
+    }
+
+    #[test]
+    fn an_exposure_set_by_hand_goes_back_to_the_camera() {
+        for (now, modes, set) in [(1, 1 | 8, 8), (1, 0x0F, 2), (4, 4 | 2, 2)] {
+            let (bench, mut hc, webcam) = exposed(now, modes);
+            assert_eq!(webcam.automatic_exposure(&mut hc), Ok(Automatic::Set));
+            assert_eq!(settings(&bench), [(1, 0x0200, vec![set])]);
+            assert_eq!(webcam.automatic_exposure(&mut hc), Ok(Automatic::Already));
+            no_violations(&bench);
+        }
+    }
+
+    #[test]
+    fn an_exposure_the_camera_sets_is_left_alone() {
+        for now in [2, 8] {
+            let (bench, mut hc, webcam) = exposed(now, 0x0F);
+            assert_eq!(webcam.automatic_exposure(&mut hc), Ok(Automatic::Already));
+            assert_eq!(settings(&bench), []);
+        }
+    }
+
+    #[test]
+    fn a_camera_with_only_manual_exposure_stays_on_it() {
+        let (bench, mut hc, webcam) = exposed(1, 1 | 4);
+        assert_eq!(webcam.automatic_exposure(&mut hc), Ok(Automatic::Missing));
+        assert_eq!(settings(&bench), []);
+    }
+
+    #[test]
+    fn a_fixed_exposure_stays_in_the_cameras_range() {
+        for (asked, time) in [(166, 166), (1, 5), (u32::MAX, 2500)] {
+            let (bench, mut hc, webcam) = exposed(8, 1 | 8);
+            let manual = Manual {
+                time,
+                min: 5,
+                max: 2500,
+            };
+            assert_eq!(webcam.manual_exposure(&mut hc, asked), Ok(Some(manual)));
+            assert_eq!(
+                settings(&bench),
+                [
+                    (1, 0x0200, vec![1]),
+                    (1, 0x0400, time.to_le_bytes().to_vec())
+                ]
+            );
+            no_violations(&bench);
+        }
+    }
+
+    #[test]
+    fn a_range_the_wrong_way_round_does_not_panic() {
+        let (bench, mut hc, webcam) = board(20_000, 0x400);
+        control(&bench, 4, 2_u32.to_le_bytes().to_vec());
+        let manual = webcam.manual_exposure(&mut hc, 166);
+        assert_eq!(manual.map(|set| set.map(|set| set.time)), Ok(Some(5)));
+    }
+
+    #[test]
+    fn a_camera_without_manual_exposure_is_left_alone() {
+        let (bench, mut hc, webcam) = exposed(8, 2 | 8);
+        assert_eq!(webcam.manual_exposure(&mut hc, 166), Ok(None));
+        assert_eq!(settings(&bench), []);
+    }
+
+    #[test]
+    fn a_camera_without_exposure_controls_is_asked_nothing() {
+        // Its terminal's `bmControls`: the mode without the time, then neither.
+        for (controls, automatic) in [(2, Automatic::Already), (0, Automatic::Missing)] {
+            let mut camera = model::xhci::camera(20_000, 0x400);
+            assert_eq!(camera.configuration[54], 0x0A);
+            camera.configuration[54] = controls;
+            let (bench, mut hc) = Xhci::with(camera);
+            let target = opened(&mut hc);
+            let webcam = Webcam::enumerate(&mut hc, target, 1).expect("a camera");
+            let before = bench.0.borrow().world.devices[0].setups.len();
+            assert_eq!(webcam.manual_exposure(&mut hc, 166), Ok(None));
+            assert_eq!(bench.0.borrow().world.devices[0].setups.len(), before);
+            assert_eq!(webcam.automatic_exposure(&mut hc), Ok(automatic));
+        }
+    }
+
+    #[test]
+    fn an_answer_cut_short_is_none() {
+        let (bench, mut hc, webcam) = exposed(1, 0x0F);
+        control(&bench, 0, Vec::new());
+        assert_eq!(webcam.automatic_exposure(&mut hc), Ok(Automatic::Missing));
+        control(&bench, 3, vec![5, 0]);
+        assert_eq!(webcam.manual_exposure(&mut hc, 166), Ok(None));
+    }
+
+    #[test]
+    fn a_refused_exposure_request_is_the_callers_to_judge() {
+        for request in [(0xA1, 0x84), (0x21, 0x01)] {
+            let (bench, mut hc, webcam) = exposed(1, 0x0F);
+            bench.0.borrow_mut().world.devices[0].stall.push(request);
+            assert_eq!(webcam.automatic_exposure(&mut hc), Err(Error::Stall));
+            assert_eq!(webcam.manual_exposure(&mut hc, 166), Err(Error::Stall));
+        }
     }
 }

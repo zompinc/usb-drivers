@@ -380,3 +380,66 @@ fn an_end_of_frame_with_nothing_in_it_is_no_frame() {
     let mut frames = Frames::new();
     assert_eq!(frames.push(&packet(EOF, &[])).ended, None);
 }
+
+/// Where the PC-W3's camera terminal starts in its descriptor, and its
+/// length.
+const TERMINAL: std::ops::Range<usize> = 39..57;
+
+#[test]
+fn the_pc_w3_takes_its_exposure_at_terminal_1() {
+    assert_eq!(PC_W3[TERMINAL][..6], [18, 0x24, 2, 1, 1, 2]);
+    let terminal = Camera::parse(&PC_W3).expect("a camera").terminal;
+    assert_eq!(
+        terminal,
+        Some(Terminal {
+            id: 1,
+            controls: 0x0A
+        })
+    );
+}
+
+#[test]
+fn a_terminal_that_takes_no_exposure_is_left_out() {
+    let changed = |at: usize, to: u8| {
+        let mut bytes = PC_W3;
+        bytes[TERMINAL][at] = to;
+        Camera::parse(&bytes).expect("a camera").terminal
+    };
+    assert_eq!(changed(4, 2), None, "another input than a camera");
+    assert_eq!(changed(2, 3), None, "an output");
+    assert_eq!(changed(14, 0), None, "no control bits");
+    assert_eq!(changed(15, 0xFF - HAS_AE_MODE), None, "no exposure mode");
+    // One too short to have control bits: the bytes after it are not its.
+    let mut bytes = PC_W3.to_vec();
+    bytes[TERMINAL.start] = 15;
+    let _ = bytes.splice(TERMINAL.start + 15..TERMINAL.end, [3, HAS_AE_MODE, 0]);
+    assert_eq!(Camera::parse(&bytes).expect("a camera").terminal, None);
+}
+
+#[test]
+fn the_first_terminal_of_the_right_interface_takes_the_exposure() {
+    // Another function's terminal, in an audio control interface before it,
+    // and a second camera terminal after the first.
+    let mut other = PC_W3[TERMINAL].to_vec();
+    other[3] = 9;
+    let audio = [&[9, 4, 7, 0, 0, 1, 1, 0, 0][..], &other].concat();
+    let mut bytes = PC_W3.to_vec();
+    let _ = bytes.splice(TERMINAL.end..TERMINAL.end, other);
+    let _ = bytes.splice(9..9, audio);
+    let terminal = Camera::parse(&bytes).expect("a camera").terminal;
+    assert_eq!(terminal.map(|terminal| terminal.id), Some(1));
+}
+
+#[test]
+fn another_video_functions_terminal_does_not_take_the_exposure() {
+    let mut bytes = PC_W3.to_vec();
+    let second = [
+        &[9, 4, 7, 0, 0, VIDEO, VIDEO_CONTROL, 0, 0][..],
+        &PC_W3[TERMINAL],
+    ]
+    .concat();
+    bytes.extend_from_slice(&second);
+    // The first function's own takes none.
+    bytes[TERMINAL][15] = 0;
+    assert_eq!(Camera::parse(&bytes).expect("a camera").terminal, None);
+}
