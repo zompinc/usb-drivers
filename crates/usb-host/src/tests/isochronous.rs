@@ -1665,11 +1665,14 @@ mod webcam {
     }
 
     #[test]
-    fn a_range_the_wrong_way_round_does_not_panic() {
-        let (bench, mut hc, webcam) = board(20_000, 0x400);
-        control(&bench, 4, 2_u32.to_le_bytes().to_vec());
-        let manual = webcam.manual_exposure(&mut hc, 166);
-        assert_eq!(manual.map(|set| set.map(|set| set.time)), Ok(Some(5)));
+    fn a_range_that_makes_no_sense_changes_nothing() {
+        // The shortest and the longest: cut short, and the wrong way round.
+        for (at, bytes) in [(3, vec![5, 0]), (4, vec![]), (4, vec![2, 0, 0, 0])] {
+            let (bench, mut hc, webcam) = exposed(8, 0x0F);
+            control(&bench, at, bytes);
+            assert!(webcam.manual_exposure(&mut hc, 166).is_err());
+            assert_eq!(settings(&bench), [], "still the camera's own");
+        }
     }
 
     #[test]
@@ -1697,12 +1700,13 @@ mod webcam {
     }
 
     #[test]
-    fn an_answer_cut_short_is_none() {
-        let (bench, mut hc, webcam) = exposed(1, 0x0F);
-        control(&bench, 0, Vec::new());
-        assert_eq!(webcam.automatic_exposure(&mut hc), Ok(Automatic::Missing));
-        control(&bench, 3, vec![5, 0]);
-        assert_eq!(webcam.manual_exposure(&mut hc, 166), Ok(None));
+    fn a_mode_there_is_not_is_an_error() {
+        for mode in [vec![], vec![0], vec![3], vec![0xFF]] {
+            let (bench, mut hc, webcam) = exposed(1, 0x0F);
+            control(&bench, 0, mode);
+            assert!(webcam.automatic_exposure(&mut hc).is_err());
+            assert_eq!(settings(&bench), []);
+        }
     }
 
     #[test]

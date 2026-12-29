@@ -409,6 +409,7 @@ fn a_terminal_that_takes_no_exposure_is_left_out() {
     assert_eq!(changed(2, 3), None, "an output");
     assert_eq!(changed(14, 0), None, "no control bits");
     assert_eq!(changed(15, 0xFF - HAS_AE_MODE), None, "no exposure mode");
+    assert_eq!(changed(3, 0), None, "the interface itself is entity 0");
     // One too short to have control bits: the bytes after it are not its.
     let mut bytes = PC_W3.to_vec();
     bytes[TERMINAL.start] = 15;
@@ -442,4 +443,20 @@ fn another_video_functions_terminal_does_not_take_the_exposure() {
     // The first function's own takes none.
     bytes[TERMINAL][15] = 0;
     assert_eq!(Camera::parse(&bytes).expect("a camera").terminal, None);
+}
+
+#[test]
+fn a_video_function_that_streams_nothing_is_passed_over() {
+    // Its control interface, UVC 1.5 with a terminal 9, before the camera's.
+    let mut terminal = PC_W3[TERMINAL].to_vec();
+    terminal[3] = 9;
+    let before = [
+        &[9, 4, 7, 0, 0, VIDEO, VIDEO_CONTROL, 0, 0][..],
+        &[13, 0x24, VC_HEADER, 0x50, 1, 0, 0, 0, 0, 0, 0, 1, 1],
+        &terminal,
+    ]
+    .concat();
+    let mut bytes = PC_W3.to_vec();
+    let _ = bytes.splice(9..9, before);
+    assert_eq!(Camera::parse(&bytes), Camera::parse(&PC_W3));
 }
