@@ -460,3 +460,66 @@ fn a_video_function_that_streams_nothing_is_passed_over() {
     let _ = bytes.splice(9..9, before);
     assert_eq!(Camera::parse(&bytes), Camera::parse(&PC_W3));
 }
+
+/// The configuration descriptor of an Arducam IMX462 camera: MJPEG and YUY2
+/// on interface 1, H.264 on interface 2, and a microphone.
+const IMX462: &[u8] = include_bytes!("imx462.bin");
+
+#[test]
+fn h264_on_an_interface_of_its_own_is_found_when_asked_for() {
+    let camera = Camera::parse_with(IMX462, Kind::H264).expect("a camera");
+    assert_eq!(
+        (camera.control, camera.streaming, camera.endpoint),
+        (0, 2, 0x82)
+    );
+    let sizes: Vec<_> = camera
+        .frames()
+        .iter()
+        .map(|f| (f.width, f.height))
+        .collect();
+    assert_eq!(sizes, [(1920, 1080), (1280, 720), (640, 480), (640, 360)]);
+    for frame in camera.frames() {
+        assert_eq!(
+            (frame.kind, frame.interval, frame.max_bytes),
+            (Kind::H264, 333_333, 0)
+        );
+    }
+    assert_eq!(camera.alternates().len(), 6);
+    let probe = Probe::of(&camera.frame(Kind::H264, 1280, 720).expect("720 lines"));
+    assert_eq!((probe.format, probe.frame, probe.interval), (1, 2, 333_333));
+}
+
+#[test]
+fn the_first_streaming_interface_is_the_one_unless_asked() {
+    let camera = Camera::parse(IMX462).expect("a camera");
+    assert_eq!((camera.streaming, camera.endpoint), (1, 0x81));
+    assert_eq!(camera.frame(Kind::H264, 1280, 720), None);
+    assert_eq!(Camera::parse_with(IMX462, Kind::Mjpeg), Some(camera));
+    assert_eq!(Camera::parse_with(&PC_W3, Kind::H264), None);
+}
+
+#[test]
+fn another_frame_based_format_is_not_h264() {
+    let mut bytes = IMX462.to_vec();
+    let at = bytes
+        .windows(4)
+        .position(|w| w == b"H264")
+        .expect("its GUID");
+    bytes[at + 3] = b'5';
+    assert_eq!(Camera::parse_with(&bytes, Kind::H264), None);
+}
+
+#[test]
+fn no_descriptor_cut_short_or_with_a_wrong_byte_panics() {
+    for end in 0..IMX462.len() {
+        let _ = Camera::parse_with(&IMX462[..end], Kind::H264);
+    }
+    let mut bytes = IMX462.to_vec();
+    for at in 0..bytes.len() {
+        for wrong in [0, 1, 0x7f, 0xff] {
+            let was = std::mem::replace(&mut bytes[at], wrong);
+            let _ = Camera::parse_with(&bytes, Kind::H264);
+            bytes[at] = was;
+        }
+    }
+}

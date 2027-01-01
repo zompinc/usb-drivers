@@ -4,8 +4,9 @@
 //!
 //! 1. [`Camera::parse`] reads the configuration: the video control
 //!    interface, the video streaming interface with its isochronous
-//!    endpoint, every MJPEG and uncompressed frame size, and every
-//!    alternate setting's bandwidth.
+//!    endpoint, every MJPEG, uncompressed and H.264 frame size, and every
+//!    alternate setting's bandwidth. A camera may have H.264 on a streaming
+//!    interface of its own: [`Camera::parse_with`] finds that one.
 //! 1. [`Probe`] is the streaming parameters: the host proposes a format,
 //!    frame size and frame interval with `SET_CUR` on [`PROBE`], reads the
 //!    camera's answer with `GET_CUR`, and sends it back on [`COMMIT`]. The
@@ -29,6 +30,8 @@ pub use exposure::{Automatic, Manual};
 
 const INTERFACE: u8 = 4;
 const ENDPOINT: u8 = 5;
+/// The length of an interface descriptor.
+const INTERFACE_BYTES: usize = 9;
 const CS_INTERFACE: u8 = 0x24;
 const VIDEO: u8 = 0x0E;
 const VIDEO_CONTROL: u8 = 1;
@@ -50,6 +53,8 @@ const VS_FORMAT_UNCOMPRESSED: u8 = 4;
 const VS_FRAME_UNCOMPRESSED: u8 = 5;
 const VS_FORMAT_MJPEG: u8 = 6;
 const VS_FRAME_MJPEG: u8 = 7;
+const VS_FORMAT_FRAME_BASED: u8 = 0x10;
+const VS_FRAME_FRAME_BASED: u8 = 0x11;
 /// Every format descriptor's subtype: uncompressed, MJPEG, MPEG-2 TS, DV,
 /// frame-based, stream-based, and UVC 1.5's H.264 and VP8 ones.
 const FORMATS: [u8; 9] = [0x04, 0x06, 0x0A, 0x0C, 0x10, 0x12, 0x13, 0x16, 0x17];
@@ -70,6 +75,11 @@ const YUY2: [u8; 16] = [
     0x59, 0x55, 0x59, 0x32, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
 ];
 
+/// The H.264 format's GUID, from the frame-based payload's descriptor.
+const H264: [u8; 16] = [
+    0x48, 0x32, 0x36, 0x34, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
 /// The most frame sizes kept.
 pub const MAX_FRAMES: usize = 32;
 /// The most alternate settings kept.
@@ -85,6 +95,21 @@ pub enum Kind {
     Yuy2,
     /// Another uncompressed format, by its GUID.
     Uncompressed([u8; 16]),
+    /// H.264: one picture's NAL units a frame, each after a start code.
+    /// Most pictures only change the ones before them, so after a lost or
+    /// damaged frame none is whole until the next that stands alone.
+    H264,
+}
+
+impl Kind {
+    /// The subtype of the frame descriptors under its format.
+    const fn frame_subtype(self) -> u8 {
+        match self {
+            Self::Mjpeg => VS_FRAME_MJPEG,
+            Self::Yuy2 | Self::Uncompressed(_) => VS_FRAME_UNCOMPRESSED,
+            Self::H264 => VS_FRAME_FRAME_BASED,
+        }
+    }
 }
 
 /// One frame size of one format.
@@ -102,7 +127,8 @@ pub struct Frame {
     pub height: u16,
     /// Its default frame interval, in 100 ns units.
     pub interval: u32,
-    /// The most bytes a frame takes.
+    /// The most bytes a frame takes, or 0 where the descriptor does not say,
+    /// as H.264's does not.
     pub max_bytes: u32,
 }
 
@@ -190,6 +216,26 @@ impl Camera {
     /// what came whole.
     #[must_use]
     pub fn parse(bytes: &[u8]) -> Option<Camera> {
+        Self::parse_streaming(bytes, 0)
+    }
+
+    /// Read a whole configuration descriptor like [`parse`](Self::parse),
+    /// but take the first streaming interface with a frame size of `kind`.
+    #[must_use]
+    pub fn parse_with(bytes: &[u8], kind: Kind) -> Option<Camera> {
+        // No configuration has more interfaces than a number can name.
+        (0..=u8::MAX)
+            .map_while(|skip| {
+                let any = bytes.len() > usize::from(skip) * INTERFACE_BYTES;
+                any.then(|| Self::parse_streaming(bytes, skip))
+            })
+            .flatten()
+            .find(|camera| camera.frames().iter().any(|f| f.kind == kind))
+    }
+
+    /// The video function with the streaming interface after the first
+    /// `skip` ones.
+    fn parse_streaming(bytes: &[u8], mut skip: u8) -> Option<Camera> {
         let mut camera = Camera {
             control: 0,
             streaming: 0,
@@ -203,6 +249,7 @@ impl Camera {
         };
         let mut control = None;
         let mut streaming = None;
+        let mut skipped = None;
         // The interface being walked: number, alternate setting, subclass.
         let mut interface = (0, 0, 0);
         // The format being walked: its index and kind.
@@ -234,8 +281,12 @@ impl Camera {
                             camera.version = 0;
                             camera.terminal = None;
                         }
+                        VIDEO_STREAMING if streaming.is_none() && skipped == Some(d[2]) => {}
                         VIDEO_STREAMING if streaming.is_none() && control.is_some() => {
-                            streaming = Some(d[2]);
+                            let wanted = skip == 0;
+                            (streaming, skipped) =
+                                (wanted.then_some(d[2]), (!wanted).then_some(d[2]));
+                            skip = skip.saturating_sub(1);
                         }
                         _ => {}
                     }
@@ -271,14 +322,11 @@ impl Camera {
                         && d[2] & 0x80 != 0
                         && d[3] & 3 == ISOCHRONOUS =>
                 {
-                    if let Some(slot) = camera.alternates.get_mut(camera.alternate_count) {
-                        *slot = Alternate {
-                            setting: interface.1,
-                            max_packet: u16::from_le_bytes([d[4], d[5]]),
-                            interval: d[6],
-                        };
-                        camera.alternate_count += 1;
-                    }
+                    camera.add_alternate(Alternate {
+                        setting: interface.1,
+                        max_packet: u16::from_le_bytes([d[4], d[5]]),
+                        interval: d[6],
+                    });
                 }
                 _ => {}
             }
@@ -286,11 +334,21 @@ impl Camera {
         }
         camera.control = control?;
         camera.streaming = streaming?;
-        let streams = camera
-            .alternates()
-            .iter()
-            .any(|a| a.setting != 0 && a.packet() > 0);
-        (camera.endpoint & 0x80 != 0 && camera.frame_count > 0 && streams).then_some(camera)
+        camera.streams().then_some(camera)
+    }
+
+    /// Whether it has frames and bandwidth to stream them with.
+    fn streams(&self) -> bool {
+        let carries = |a: &Alternate| a.setting != 0 && a.packet() > 0;
+        self.endpoint & 0x80 != 0 && self.frame_count > 0 && self.alternates().iter().any(carries)
+    }
+
+    /// Keep `alternate`, if there is room.
+    fn add_alternate(&mut self, alternate: Alternate) {
+        if let Some(slot) = self.alternates.get_mut(self.alternate_count) {
+            *slot = alternate;
+            self.alternate_count += 1;
+        }
     }
 
     /// A class-specific descriptor of the streaming interface: its header,
@@ -316,22 +374,33 @@ impl Camera {
                 };
                 *format = Some((d[3], kind));
             }
-            VS_FRAME_MJPEG | VS_FRAME_UNCOMPRESSED if length >= 26 => {
+            VS_FORMAT_FRAME_BASED if length >= 28 => {
+                let guid = d.iter().skip(5).take(H264.len());
+                *format = guid.eq(&H264).then_some((d[3], Kind::H264));
+            }
+            VS_FRAME_MJPEG | VS_FRAME_UNCOMPRESSED | VS_FRAME_FRAME_BASED if length >= 26 => {
                 // A frame belongs to the format before it, and only of its
                 // own kind.
-                let mjpeg = d[2] == VS_FRAME_MJPEG;
                 if let Some((index, kind)) = *format
-                    && (kind == Kind::Mjpeg) == mjpeg
+                    && kind.frame_subtype() == d[2]
                     && let Some(slot) = self.frames.get_mut(self.frame_count)
                 {
+                    let first = u32::from_le_bytes([d[17], d[18], d[19], d[20]]);
+                    let second = u32::from_le_bytes([d[21], d[22], d[23], d[24]]);
+                    // A frame-based one has no size before its interval.
+                    let (max_bytes, interval) = if kind == Kind::H264 {
+                        (0, first)
+                    } else {
+                        (first, second)
+                    };
                     *slot = Frame {
                         format: index,
                         kind,
                         index: d[3],
                         width: u16::from_le_bytes([d[5], d[6]]),
                         height: u16::from_le_bytes([d[7], d[8]]),
-                        interval: u32::from_le_bytes([d[21], d[22], d[23], d[24]]),
-                        max_bytes: u32::from_le_bytes([d[17], d[18], d[19], d[20]]),
+                        interval,
+                        max_bytes,
                     };
                     self.frame_count += 1;
                 }
@@ -683,12 +752,37 @@ impl Webcam {
     ///
     /// [`Error::NotCamera`] for any other device, [`Error::Host`] when a
     /// request fails.
-    pub fn enumerate<H: Host>(hc: &mut H, mut target: Target, address: u8) -> Result<Self, Error> {
+    pub fn enumerate<H: Host>(hc: &mut H, target: Target, address: u8) -> Result<Self, Error> {
+        Self::enumerate_as(hc, target, address, Camera::parse)
+    }
+
+    /// Like [`enumerate`](Self::enumerate), for the camera's first streaming
+    /// interface with a frame size of `kind`.
+    ///
+    /// # Errors
+    ///
+    /// As [`enumerate`](Self::enumerate), with [`Error::NotCamera`] for a
+    /// camera that has no such frame size.
+    pub fn enumerate_with<H: Host>(
+        hc: &mut H,
+        target: Target,
+        address: u8,
+        kind: Kind,
+    ) -> Result<Self, Error> {
+        Self::enumerate_as(hc, target, address, |bytes| Camera::parse_with(bytes, kind))
+    }
+
+    fn enumerate_as<H: Host>(
+        hc: &mut H,
+        mut target: Target,
+        address: u8,
+        parse: impl FnOnce(&[u8]) -> Option<Camera>,
+    ) -> Result<Self, Error> {
         let mut config = [0; CONFIGURATION_BYTES];
         let found = host::read_configuration(hc, &mut target, address, &mut config)
             .map_err(Error::from)
             .and_then(|bytes| {
-                let camera = Camera::parse(bytes).ok_or(Error::NotCamera)?;
+                let camera = parse(bytes).ok_or(Error::NotCamera)?;
                 host::set_configuration(hc, &target, bytes)?;
                 Ok(camera)
             });
