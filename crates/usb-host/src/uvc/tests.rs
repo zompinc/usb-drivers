@@ -494,7 +494,11 @@ fn the_first_streaming_interface_is_the_one_unless_asked() {
     let camera = Camera::parse(IMX462).expect("a camera");
     assert_eq!((camera.streaming, camera.endpoint), (1, 0x81));
     assert_eq!(camera.frame(Kind::H264, 1280, 720), None);
-    assert_eq!(Camera::parse_with(IMX462, Kind::Mjpeg), Some(camera));
+    let mjpeg = Camera::parse_with(IMX462, Kind::Mjpeg).expect("a camera");
+    assert_eq!((mjpeg.streaming, mjpeg.endpoint), (1, 0x81));
+    let (first, others) = camera.frames().split_at(4);
+    assert_eq!(mjpeg.frames(), first);
+    assert!(others.iter().all(|f| f.kind == Kind::Yuy2));
     assert_eq!(Camera::parse_with(&PC_W3, Kind::H264), None);
 }
 

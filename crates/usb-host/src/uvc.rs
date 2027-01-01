@@ -4,9 +4,10 @@
 //!
 //! 1. [`Camera::parse`] reads the configuration: the video control
 //!    interface, the video streaming interface with its isochronous
-//!    endpoint, every MJPEG, uncompressed and H.264 frame size, and every
-//!    alternate setting's bandwidth. A camera may have H.264 on a streaming
-//!    interface of its own: [`Camera::parse_with`] finds that one.
+//!    endpoint, every MJPEG and uncompressed frame size, and every
+//!    alternate setting's bandwidth. [`Camera::parse_with`] reads those of
+//!    one kind alone, also H.264's in a frame-based format, which a camera
+//!    may have on a streaming interface of its own.
 //! 1. [`Probe`] is the streaming parameters: the host proposes a format,
 //!    frame size and frame interval with `SET_CUR` on [`PROBE`], reads the
 //!    camera's answer with `GET_CUR`, and sends it back on [`COMMIT`]. The
@@ -212,30 +213,32 @@ impl Camera {
     /// Read the first video function out of a whole configuration
     /// descriptor, if it has one that streams over an isochronous
     /// endpoint. Frame sizes past [`MAX_FRAMES`] and alternate settings
-    /// past [`MAX_ALTERNATES`] are left out; a descriptor cut short keeps
+    /// past [`MAX_ALTERNATES`] are left out, and so is H.264, which
+    /// [`parse_with`](Self::parse_with) finds; a descriptor cut short keeps
     /// what came whole.
     #[must_use]
     pub fn parse(bytes: &[u8]) -> Option<Camera> {
-        Self::parse_streaming(bytes, 0)
+        Self::parse_streaming(bytes, 0, |kind| kind != Kind::H264)
     }
 
     /// Read a whole configuration descriptor like [`parse`](Self::parse),
-    /// but take the first streaming interface with a frame size of `kind`.
+    /// but take the first streaming interface with a frame size of `kind`,
+    /// and only those.
     #[must_use]
     pub fn parse_with(bytes: &[u8], kind: Kind) -> Option<Camera> {
         // No configuration has more interfaces than a number can name.
         (0..=u8::MAX)
-            .map_while(|skip| {
-                let any = bytes.len() > usize::from(skip) * INTERFACE_BYTES;
-                any.then(|| Self::parse_streaming(bytes, skip))
-            })
-            .flatten()
-            .find(|camera| camera.frames().iter().any(|f| f.kind == kind))
+            .take_while(|&skip| bytes.len() > usize::from(skip) * INTERFACE_BYTES)
+            .find_map(|skip| Self::parse_streaming(bytes, skip, |other| other == kind))
     }
 
     /// The video function with the streaming interface after the first
-    /// `skip` ones.
-    fn parse_streaming(bytes: &[u8], mut skip: u8) -> Option<Camera> {
+    /// `skip` ones, and its frame sizes of the kinds that are `wanted`.
+    fn parse_streaming(
+        bytes: &[u8],
+        mut skip: u8,
+        wanted: impl Fn(Kind) -> bool,
+    ) -> Option<Camera> {
         let mut camera = Camera {
             control: 0,
             streaming: 0,
@@ -283,9 +286,9 @@ impl Camera {
                         }
                         VIDEO_STREAMING if streaming.is_none() && skipped == Some(d[2]) => {}
                         VIDEO_STREAMING if streaming.is_none() && control.is_some() => {
-                            let wanted = skip == 0;
+                            let found = skip == 0;
                             (streaming, skipped) =
-                                (wanted.then_some(d[2]), (!wanted).then_some(d[2]));
+                                (found.then_some(d[2]), (!found).then_some(d[2]));
                             skip = skip.saturating_sub(1);
                         }
                         _ => {}
@@ -314,6 +317,7 @@ impl Camera {
                 }
                 (CS_INTERFACE, VIDEO_STREAMING) if streaming == Some(interface.0) => {
                     camera.streaming_descriptor(&d, length, &mut format);
+                    format = format.filter(|&(_, kind)| wanted(kind));
                 }
                 (ENDPOINT, VIDEO_STREAMING)
                     if length >= 7
