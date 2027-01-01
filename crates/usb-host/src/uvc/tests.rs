@@ -498,6 +498,47 @@ fn the_first_streaming_interface_is_the_one_unless_asked() {
     assert_eq!(Camera::parse_with(&PC_W3, Kind::H264), None);
 }
 
+/// A streaming interface with `first`'s and then `second`'s formats: each a
+/// format of `count` frame sizes, 1 to `count` pixels across.
+fn with_formats(formats: [(Kind, u8); 2]) -> Vec<u8> {
+    let mut bytes = std::vec![
+        9, 4, 0, 0, 0, 0x0E, 1, 0, 0, // the control interface
+        9, 4, 1, 0, 0, 0x0E, 2, 0, 0, // the streaming interface
+        7, 0x24, 1, 2, 0, 0, 0x81,
+    ];
+    for (index, (kind, count)) in (1..).zip(formats) {
+        let (length, format, frame) = match kind {
+            Kind::H264 => (28, 0x10, 0x11),
+            _ => (11, 6, 7),
+        };
+        let mut descriptor = [0; 28];
+        descriptor[..5].copy_from_slice(&[length, 0x24, format, index, count]);
+        if kind == Kind::H264 {
+            descriptor[5..21].copy_from_slice(&H264);
+        }
+        bytes.extend(&descriptor[..usize::from(length)]);
+        for size in 1..=count {
+            let mut descriptor = [0; 30];
+            descriptor[..8].copy_from_slice(&[30, 0x24, frame, size, 0, size, 0, 1]);
+            bytes.extend(descriptor);
+        }
+    }
+    bytes.extend([9, 4, 1, 1, 1, 0x0E, 2, 0, 0]);
+    bytes.extend([7, 5, 0x81, 1, 0, 2, 1]);
+    bytes
+}
+
+#[test]
+fn many_sizes_of_one_kind_leave_room_for_the_other() {
+    let many = u8::try_from(MAX_FRAMES).unwrap();
+    let bytes = with_formats([(Kind::H264, many), (Kind::Mjpeg, 1)]);
+    let camera = Camera::parse(&bytes).expect("a camera");
+    assert!(camera.frame(Kind::Mjpeg, 1, 1).is_some());
+    let bytes = with_formats([(Kind::Mjpeg, many), (Kind::H264, 1)]);
+    let camera = Camera::parse_with(&bytes, Kind::H264).expect("a camera");
+    assert!(camera.frame(Kind::H264, 1, 1).is_some());
+}
+
 #[test]
 fn another_frame_based_format_is_not_h264() {
     let mut bytes = IMX462.to_vec();
